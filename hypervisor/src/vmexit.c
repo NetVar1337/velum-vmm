@@ -10,6 +10,7 @@
 #include "persist.h"
 #include "syscall.h"
 #include "filter.h"
+#include "conceal.h"
 
 // Byte offset of PER_CPU_DATA.LaunchCallerRsp, read by HvHostEntryStub's
 // VMRESUME failure fallback (src/vmx.asm). A runtime lookup avoids duplicating
@@ -191,9 +192,15 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
 
     if (leaf == 1) {
         // Concealment baseline: ECX bit 31 (hypervisor present) is cleared,
-        // matching bare metal. The VMX capability bit (ECX bit 5) is left
-        // genuine; a guest VMXON attempt still exits and takes #UD below.
-        regs[2] &= 0x7FFFFFFF;
+        // matching bare metal, where it is already zero and this is a no-op.
+        // Under nested VMX an outer hypervisor set the bit before Velum ran:
+        // preserving the outer truth keeps leaf 1 consistent with the outer
+        // vendor leaves, which contradicting it would not. The VMX capability
+        // bit (ECX bit 5) is left genuine; a guest VMXON attempt still exits
+        // and faults per the firmware VT-x-disabled story below.
+        if (!ConcealOuterHypervisorVisible()) {
+            regs[2] &= 0x7FFFFFFF;
+        }
     } else if (!Cpu->Persist.Launched && leaf == 0x40000000) {
         regs[0] = (int)HV_HYPERVISOR_MAX_LEAF;    // EAX = max hypervisor leaf
         regs[1] = (int)HV_HYPERVISOR_VENDOR_EBX;  // EBX = "Velu"

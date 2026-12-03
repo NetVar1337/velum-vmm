@@ -88,7 +88,18 @@ typedef struct _CONCEAL_CPUID_SAMPLE {
 static CONCEAL_CPUID_KEY g_CpuidResolved[CONCEAL_CPUID_ENTRIES];
 static CONCEAL_CPUID_SAMPLE g_ConcealBaseline[MAXIMUM_PROCESSORS][CONCEAL_CPUID_ENTRIES];
 static BOOLEAN g_ConcealCaptured;
+static BOOLEAN g_ConcealOuterHypervisor;
 static ULONG64 g_CpuidNativeCost = ~(ULONG64)0;
+
+// TRUE when the bare-metal baseline itself was taken under an outer hypervisor
+// (nested VMX): leaf-1 bit 31 was set before launch. In that environment the
+// coherent story is the outer hypervisor's, so the guest must keep seeing the
+// bit set rather than a vendor leaf that claims an outer VMM and a leaf-1 that
+// denies it. Returns FALSE until ConcealCaptureAll has run.
+BOOLEAN ConcealOuterHypervisorVisible(VOID)
+{
+    return g_ConcealCaptured && g_ConcealOuterHypervisor;
+}
 
 // Arms the permanent IA32_FEATURE_CONTROL read interception on a freshly
 // allocated, zeroed MSR bitmap (read-low half, SDM Vol. 3C 24.6.9). Unlike the
@@ -171,12 +182,23 @@ NTSTATUS ConcealCaptureAll(VOID)
         KeRevertToUserGroupAffinityThread(&previous);
     }
     g_ConcealCaptured = TRUE;
+    // Entry 1 is leaf 1 subleaf 0; Reg[2] is ECX. An outer hypervisor sets the
+    // present bit before any Velum code runs, so core 0 decides for all cores.
+    g_ConcealOuterHypervisor =
+        (g_ConcealBaseline[0][1].Reg[2] & CONCEAL_HYPERVISOR_BIT) != 0;
+    if (g_ConcealOuterHypervisor) {
+        HV_INFO("CONCEAL: baseline taken under an outer hypervisor; guest leaf-1 bit 31 stays set for consistency\n");
+    }
     HV_INFO("CONCEAL: %lu core(s) baselined: %u CPUID leaves, max basic 0x%08lX, max extended 0x%08lX\n",
         g_CpuCount, (unsigned int)CONCEAL_CPUID_ENTRIES, maxBasic, maxExtended);
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN ConcealCompareCore(ULONG Index, PBOOLEAN OuterHypervisor)
+// Plain equality per register. Leaf-1 ECX needs no special case: on bare metal
+// the handler clears bit 31, matching a baseline of zero, and under nested VMX
+// it preserves the outer hypervisor's bit, matching a baseline of one. Either
+// way a mismatch means the handler deviates from the captured truth.
+static BOOLEAN ConcealCompareCore(ULONG Index)
 {
     int regs[4];
     ULONG e, r;
@@ -188,26 +210,6 @@ static BOOLEAN ConcealCompareCore(ULONG Index, PBOOLEAN OuterHypervisor)
         for (r = 0; r < 4; ++r) {
             ULONG64 baseline = g_ConcealBaseline[Index][e].Reg[r];
             ULONG64 live = (ULONG64)(ULONG)regs[r];
-
-            // Leaf 1 ECX bit 31 is the one field the handler intentionally
-            // clears (vmexit.c). Require it clear in the guest, and compare the
-            // remaining 31 bits exactly. A set bit in the baseline means an
-            // outer hypervisor was visible before launch (nested VMX); the
-            // caller reports that instead of failing the check.
-            if (leaf == 1u && subleaf == 0u && r == 2) {
-                if ((baseline & CONCEAL_HYPERVISOR_BIT) != 0) { *OuterHypervisor = TRUE; }
-                if ((live & CONCEAL_HYPERVISOR_BIT) != 0) {
-                    HV_ERROR("CONCEAL: core %lu CPUID leaf 1 ECX bit 31 still set in guest (0x%08I64X)\n",
-                        Index, live);
-                    return FALSE;
-                }
-                if ((baseline & ~CONCEAL_HYPERVISOR_BIT) != (live & ~CONCEAL_HYPERVISOR_BIT)) {
-                    HV_ERROR("CONCEAL: core %lu CPUID leaf 1 ECX differs from baseline: 0x%08I64X -> 0x%08I64X\n",
-                        Index, baseline, live);
-                    return FALSE;
-                }
-                continue;
-            }
             if (baseline != live) {
                 HV_ERROR("CONCEAL: core %lu CPUID leaf 0x%08lX subleaf 0x%08lX register %lu differs: baseline 0x%08I64X live 0x%08I64X\n",
                     Index, leaf, subleaf, r, baseline, live);
@@ -383,14 +385,15 @@ NTSTATUS ConcealSelfCheckAll(VOID)
     if (!g_ConcealCaptured) { return STATUS_INVALID_DEVICE_STATE; }
     for (i = 0; i < g_CpuCount; ++i) {
         BOOLEAN ok = TRUE;
-        BOOLEAN outer = FALSE;
         target.Mask = (KAFFINITY)1 << i;
         KeSetSystemGroupAffinityThread(&target, &previous);
-        if (!ConcealCompareCore(i, &outer)) { ok = FALSE; }
+        if (!ConcealCompareCore(i)) { ok = FALSE; }
         if (!ConcealCheckFeatureControl(i)) { ok = FALSE; }
         if (!ConcealCheckCr4Vmxe(i)) { ok = FALSE; }
         if (!ConcealRmwMsr(i, CONCEAL_MSR_LSTAR, "LSTAR")) { ok = FALSE; }
         if (!ConcealRmwMsr(i, MSR_IA32_SYSENTER_EIP, "SYSENTER_EIP")) { ok = FALSE; }
+        if (!ConcealRmwMsr(i, MSR_IA32_SYSENTER_CS, "SYSENTER_CS")) { ok = FALSE; }
+        if (!ConcealRmwMsr(i, MSR_IA32_SYSENTER_ESP, "SYSENTER_ESP")) { ok = FALSE; }
         if (!ConcealCheckTsc(i)) { ok = FALSE; }
         if (i == 0) {
             // Telemetry only: CPUID cost as guest minus native is the exit
@@ -402,14 +405,6 @@ NTSTATUS ConcealSelfCheckAll(VOID)
                 guestCost > g_CpuidNativeCost ? guestCost - g_CpuidNativeCost : 0);
         }
         KeRevertToUserGroupAffinityThread(&previous);
-        if (outer) {
-            // Nested VMX: the baseline itself was taken under an outer
-            // hypervisor, so a hidden leaf-1 bit diverges from that baseline by
-            // design. The cross-leaf consistency vector cannot be satisfied
-            // in that environment; report it instead of failing the load.
-            HV_ERROR("CONCEAL: core %lu baseline saw leaf-1 bit 31 set (outer hypervisor); concealed leaf-1 intentionally differs\n",
-                i);
-        }
         if (ok) {
             HV_INFO("CONCEAL: core %lu CPUID identical (%u leaves), FEATURE_CONTROL locked-off, CR4.VMXE sticky, MSR readback exact, TSC consistent\n",
                 i, (unsigned int)CONCEAL_CPUID_ENTRIES);

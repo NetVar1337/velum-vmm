@@ -32,9 +32,11 @@ for its leaves. No missing CPU instruction support is synthesized.
 
 Defaults are the genuine identity: no rule overrides are configured, so every
 editable leaf returns hardware values. Leaf-1 handling stays in place
-independently of the rules: the hypervisor-present bit (ECX bit 31) is cleared,
-matching bare metal, and the VMX capability bit (ECX bit 5) passes through
-genuinely. OFF also passes the editable identity queries through; the
+independently of the rules: the hypervisor-present bit (ECX bit 31) is cleared
+on bare metal, and preserved under nested VMX where an outer hypervisor set it
+so the outer vendor leaves stay consistent, and the VMX capability bit (ECX
+bit 5) passes through genuinely. OFF also passes the editable identity queries
+through; the
 difference is only whether added rules take effect. Rules configure live CPUID
 identity responses. OS-cached strings may retain their earlier values.
 Dashboard Diagnostics checks applied rules across CPUs; an arbitrary
@@ -58,17 +60,18 @@ transition each core captures a bare-metal baseline of 36 deterministic CPUID
 leaves (identity, cache, topology, feature and extended leaves, the hypervisor
 range, the control leaf under a QUERY, STOP and unknown command, and two
 out-of-range probes). After the persistent launch the driver re-runs the same
-leaves as the guest: every register must match the baseline, leaf-1 ECX bit 31
-must be clear, and the check also performs detector-style LSTAR and
-SYSENTER_EIP read-modify-write cycles under CLI/STI plus a TSC rate
+leaves as the guest: every register must match the baseline, which proves
+leaf-1 ECX bit 31 clear on bare metal and preserved under a nested-VMX
+baseline, and the check also performs detector-style LSTAR and
+SYSENTER_EIP/CS/ESP read-modify-write cycles under CLI/STI plus a TSC rate
 validation (timed windows against the shared-page interrupt clock, the leaf-15
 enumeration, RDMSR(IA32_TSC) and RDTSCP). The VT-x-visible story is verified
 too: IA32_FEATURE_CONTROL must read back locked with VMX disabled, and a
 CR4.VMXE write must be sticky and restore cleanly, matching firmware with VT-x
 disabled. The one irreducible residual, the CPUID VM-exit round trip, is
 logged as a measured cycle count instead of being claimed away. A nested VMX
-baseline (leaf-1 bit 31 set by an outer hypervisor) is reported, not treated as
-a mismatch. Any real mismatch fails the driver load with a rollback.
+baseline is handled by preserving the outer hypervisor's bit, not by failing.
+Any real mismatch fails the driver load with a rollback.
 
 Applied settings survive console reconnect, reset on driver reload, and are not
 stored in the filter profile. CPUID Apply/Reset leaves TSC settings unchanged.

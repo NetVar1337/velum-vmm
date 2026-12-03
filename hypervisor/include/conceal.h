@@ -17,3 +17,9 @@ NTSTATUS ConcealSelfCheckAll(VOID);  // DriverEntry, after PersistLaunchAllCores
 // bitmap (read-low half). Call once per core right after allocation; the bit
 // is never cleared, unlike the TSC pair armed only while an offset is active.
 VOID ConcealMsrBitmapPrepare(PVOID MsrBitmap);
+
+// TRUE while the bare-metal baseline was taken under an outer hypervisor
+// (nested VMX): leaf-1 ECX bit 31 was set before launch, and the CPUID handler
+// preserves it instead of clearing, keeping leaf 1 consistent with the outer
+// vendor leaves. FALSE until ConcealCaptureAll has run.
+BOOLEAN ConcealOuterHypervisorVisible(VOID);

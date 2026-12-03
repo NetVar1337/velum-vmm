@@ -468,10 +468,15 @@ static NTSTATUS HookCpuidSelfTest(VOID)
     signature = g_CpuidProbe[4];
 
     status = STATUS_SUCCESS;
-    if ((leaf1Ecx & 0x80000000ull) != 0) {
+    if ((leaf1Ecx & 0x80000000ull) != 0 && !ConcealOuterHypervisorVisible()) {
         HV_ERROR("CPUID: leaf 1 ECX bit 31 SET (0x%08I64X) -> hypervisor-present not spoofed\n",
             leaf1Ecx);
         status = STATUS_UNSUCCESSFUL;
+    } else if ((leaf1Ecx & 0x80000000ull) != 0) {
+        // Nested VMX: the outer hypervisor set the bit before launch and the
+        // runtime preserves it; the handler must not contradict the baseline.
+        HV_INFO("CPUID: outer hypervisor visible; leaf 1 ECX bit 31 preserved (0x%08I64X)\n",
+            leaf1Ecx);
     }
 
     if (vendorEbx != HV_HYPERVISOR_VENDOR_EBX ||

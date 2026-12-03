@@ -34,6 +34,7 @@ This article follows those transitions through the implementation. It also docum
 16. [Runtime evidence and validation](#16-runtime-evidence-and-validation)
 17. [Operating model and further work](#17-operating-model-and-further-work)
 18. [Source map and references](#18-source-map-and-references)
+19. [Observable footprint](#19-observable-footprint)
 
 ## 1. Scope and evidence
 
@@ -448,7 +449,7 @@ Console profiles preserve selected preferences, not all driver state. Policy, ru
 
 The handler executes the requested leaf/subleaf and applies implemented adjustments. A reserved control leaf is handled separately. Privileged mutation commands validate their internal entry context; the public menu is not an arbitrary VMCS-writing interface.
 
-Editable identity rules are limited to 16 exact leaf/subleaf entries and restricted identity fields. Feature, topology and frequency claims are not arbitrary overrides. Guest leaf-1 handling is baseline behavior, independent of optional identity rules: the hypervisor-present bit (ECX bit 31) is cleared, matching bare metal, while the VMX capability bit (ECX bit 5) passes through genuinely. Default identity rules are empty, so every editable leaf returns hardware values until an operator configures overrides.
+Editable identity rules are limited to 16 exact leaf/subleaf entries and restricted identity fields. Feature, topology and frequency claims are not arbitrary overrides. Guest leaf-1 handling is baseline behavior, independent of optional identity rules: on bare metal the hypervisor-present bit (ECX bit 31) is cleared, matching a baseline of zero, while the VMX capability bit (ECX bit 5) passes through genuinely. Under nested VMX an outer hypervisor set bit 31 before Velum ran; the runtime preserves it there, because a vendor leaf that reports the outer VMM must not be contradicted by a leaf-1 bit that denies it. Default identity rules are empty, so every editable leaf returns hardware values until an operator configures overrides.
 
 The remaining VT-x-visible state is emulated as one coherent story: VT-x exists but firmware disabled it. IA32_FEATURE_CONTROL reads report the lock set and VMX-outside-SMX clear; CR4.VMXE writes are sticky in the shadow while the real bit stays forced on; VMXON faults exactly like locked-off firmware (#GP(0) once the guest has set CR4.VMXE, #UD while it is clear), and the other VMX instructions keep taking #UD because the guest is never in VMX operation. A guest probing VMX reaches the same conclusion it would on firmware with VT-x disabled, with no observable contradiction.
 
@@ -456,7 +457,7 @@ The control leaf remains part of the CPUID ABI but is concealed while no adminis
 
 ### Concealment self-check
 
-Driver startup verifies the concealment contract instead of assuming it. Before the first VMX transition, each core captures a bare-metal baseline of 36 deterministic CPUID leaves, including the hypervisor range, the control leaf under a QUERY, STOP and unknown command, and two out-of-range probes one past the maximum basic and extended leaves. After the persistent launch the same code runs as the guest and re-executes every entry: values must be identical, leaf-1 ECX bit 31 must be clear, and only that bit may differ from the baseline (which happens only under nested VMX, where the baseline itself was taken under an outer hypervisor). The check then performs the detector-style LSTAR and SYSENTER_EIP read-modify-write cycles under CLI/STI and requires exact readback, validates the VT-x-disabled story (FEATURE_CONTROL must read back locked with VMX-off, and a CR4.VMXE write must be sticky and restore cleanly), and validates the TSC: two timed windows against the shared-page interrupt clock must agree within 0.5%, match the leaf-15 enumeration within 2% when the platform reports one, and RDMSR(IA32_TSC)/RDTSCP must track RDTSC. Finally it logs the one irreducible residual as telemetry: a best-of-five CPUID loop measured natively before launch and again as guest, quantifying the VM-exit round trip no control bit can remove. Any mismatch fails driver startup with a rollback, so a concealment regression cannot load silently. Implementation: [`conceal.c`](../../hypervisor/src/conceal.c).
+Driver startup verifies the concealment contract instead of assuming it. Before the first VMX transition, each core captures a bare-metal baseline of 36 deterministic CPUID leaves, including the hypervisor range, the control leaf under a QUERY, STOP and unknown command, and two out-of-range probes one past the maximum basic and extended leaves. After the persistent launch the same code runs as the guest and re-executes every entry: every register must be identical to the baseline, which on bare metal proves leaf-1 bit 31 clear and under nested VMX proves the outer hypervisor's bit preserved. The check then performs the detector-style LSTAR and SYSENTER_EIP/CS/ESP read-modify-write cycles under CLI/STI and requires exact readback, validates the VT-x-disabled story (FEATURE_CONTROL must read back locked with VMX-off, and a CR4.VMXE write must be sticky and restore cleanly), and validates the TSC: two timed windows against the shared-page interrupt clock must agree within 0.5%, match the leaf-15 enumeration within 2% when the platform reports one, and RDMSR(IA32_TSC)/RDTSCP must track RDTSC. Finally it logs the one irreducible residual as telemetry: a best-of-five CPUID loop measured natively before launch and again as guest, quantifying the VM-exit round trip no control bit can remove. Any mismatch fails driver startup with a rollback, so a concealment regression cannot load silently. Implementation: [`conceal.c`](../../hypervisor/src/conceal.c).
 
 
 ### Trap surface
@@ -750,3 +751,20 @@ a concrete workload for further testing.
 Architectural terminology follows the [Intel Software Developer's Manuals](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html). Consult VMX controls, VM-entry/exit, EPT, VPID and CET in the edition being used; section numbers vary. The source map identifies what Velum actually implements.
 
 Windows contracts and deployment requirements are documented by Microsoft: [kernel export lookup](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmgetsystemroutineaddress), [Windows Startup Settings](https://support.microsoft.com/en-us/windows/experience/startup-boot/windows-startup-settings), and [Hyper-V coexistence](https://learn.microsoft.com/en-us/troubleshoot/windows-client/application-management/virtualization-apps-not-work-with-hyper-v). The VMware setting above records the configuration used in the successful Windows 10 startup test.
+
+## 19. Observable footprint
+
+Concealment hides what the *virtualized environment* reveals about the VMM; it does not and must not hide the driver from Windows itself. This section records, from a defender's point of view, exactly what is observable about a running Velum. It is the honest counterpart to the concealment work and the basis for any independent audit.
+
+| Surface | Observable |
+| --- | --- |
+| Service and file | A normal SCM service and the signed `velum.sys` on disk; loadable, enumerable, hashable like any driver |
+| Module list | `velum.sys` appears in `PsLoadedModuleList` and standard module enumeration; nothing is unlinked or stroked |
+| Device object | The control device exists while the runtime is up; opening it is what unconceals the control leaf |
+| Startup log | The `CONCEAL:` baseline, per-core self-check and CPUID-cost lines are printed at load and visible in DebugView |
+| CPUID state | Guest CPUID, MSRs, TSC and CR4 are bit-identical to the captured bare-metal baseline (verified at every load) |
+| CPUID timing | The measured CPUID exit round trip (logged as telemetry) is detectable by statistical timing; no control bit removes it |
+| Hooks armed | While entry hooks are committed, EPT splits and their timing are observable artifacts of the hook feature itself |
+| PMU | Instruction-retired counts diverge across VM exits, as for any VT-x hypervisor |
+
+The design position: a research hypervisor declares itself to its own operating system (service, module, logs, self-check) while adding nothing observable *inside* the virtualized environment beyond the two irreducible timing residuals. Hiding the module from the OS it runs on is rootkit territory and is out of scope by intent.
