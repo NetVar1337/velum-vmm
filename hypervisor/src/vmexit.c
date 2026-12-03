@@ -239,13 +239,15 @@ static BOOLEAN VmExitCompensateCovers(ULONG Msr)
     }
 }
 
-// Open (or re-open) the window after a runtime guest CPUID. Returns the
-// dispatch action; failures take the shared cannot-continue path.
-static ULONG64 VmExitCompensateArm(PPER_CPU_DATA Cpu, ULONG64 EntryTsc)
+// Open (or re-open) the window after a runtime exit whose guest-visible cost
+// must look native (CPUID, intercepted MSR reads, injected faults). Returns
+// the dispatch action; failures take the shared cannot-continue path.
+static ULONG64 VmExitCompensateArm(PPER_CPU_DATA Cpu)
 {
     ULONG64 primary = 0, armTsc;
     ULONG64 cost = ConcealNativeCpuidCost();
     ULONG caps = ConcealCompensateCaps();
+    if (!Cpu->Persist.Launched) { return VMEXIT_ACTION_RESUME; }
     if (cost == ~(ULONG64)0 || cost == 0) { return VMEXIT_ACTION_RESUME; }
     // The RDTSC-exiting control must be settable on this CPU (MSR 0x484).
     if ((Cpu->Capabilities.Primary.Allowed1 & PRIMARY_RDTSC_EXITING) == 0) {
@@ -257,11 +259,16 @@ static ULONG64 VmExitCompensateArm(PPER_CPU_DATA Cpu, ULONG64 EntryTsc)
         return VmExitFail(Cpu);
     }
     armTsc = __rdtsc();
+    // Draw this window's cost from the sampled native distribution so repeated
+    // measurements see silicon-like jitter rather than one constant.
+    cost = ConcealCpuidCostSample(armTsc);
+    if (cost == 0) { cost = ConcealNativeCpuidCost(); }
     // Debt hides the exit round trip from every covered clock while keeping
     // the sandwich at ~native cost: reads return real - debt, and
-    // armTsc - EntryTsc is the measured exit latency up to this point.
-    Cpu->CompensateDebt = armTsc > EntryTsc + cost ? armTsc - EntryTsc - cost : 0;
-    Cpu->CompensateEntryTsc = EntryTsc;
+    // armTsc - ExitEntryTsc is the measured exit latency up to this point.
+    Cpu->CompensateDebt = armTsc > Cpu->ExitEntryTsc + cost ?
+        armTsc - Cpu->ExitEntryTsc - cost : 0;
+    Cpu->CompensateEntryTsc = Cpu->ExitEntryTsc;
     // Trap IA32_TSC unless the operator offset already keeps it trapped
     // (tsc.c owns the bit in that case).
     if (Cpu->Tsc.Offset == 0) {
@@ -366,9 +373,6 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     int leaf = (int)(GuestRax & 0xFFFFFFFFull);
     int subleaf = (int)(Cpu->GuestRegs.Rcx & 0xFFFFFFFFull);
     int regs[4];
-    // Sample the clock as early as possible: this approximates the guest's
-    // CPUID-entry TSC for the one-shot compensation window armed below.
-    ULONG64 entryTsc = __rdtsc();
 
     if (Cpu->Persist.Launched && (ULONG)leaf == HV_CONTROL_LEAF &&
         PersistHandleControl(Cpu) != 0) {
@@ -420,9 +424,9 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
         return VMEXIT_ACTION_RESUME;
     }
 
-    // Runtime guest CPUID: arm the one-shot timestamp trap so a
+    // Runtime guest CPUID: open the compensation window so a
     // RDTSC;CPUID;RDTSC measurement observes the calibrated native cost.
-    return VmExitCompensateArm(Cpu, entryTsc);
+    return VmExitCompensateArm(Cpu);
 }
 
 // Advance the guest RIP past an instruction whose length can vary with prefixes
@@ -455,7 +459,9 @@ static ULONG64 VmExitInjectGp(PPER_CPU_DATA Cpu)
         VmxWrite(VMCS_ENTRY_INTERRUPTION_INFORMATION, 0x80000B0Dull) != 0) {
         return VmExitFail(Cpu);
     }
-    return VMEXIT_ACTION_RESUME;
+    // An emulated #GP costs a VM exit that bare metal does not pay; open the
+    // compensation window so a detector timing the fault sees native cost.
+    return VmExitCompensateArm(Cpu);
 }
 
 static ULONG64 VmExitHandleTimingMsr(PPER_CPU_DATA Cpu, BOOLEAN Write)
@@ -478,7 +484,9 @@ static ULONG64 VmExitHandleTimingMsr(PPER_CPU_DATA Cpu, BOOLEAN Write)
         Cpu->GuestRegs.Rax = (ULONG)value;
         Cpu->GuestRegs.Rdx = (ULONG)(value >> 32);
         if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 32
-        return VMEXIT_ACTION_RESUME;
+        // This read exits only because of the concealment story; compensate
+        // so its measured cost matches a native locked-firmware read.
+        return VmExitCompensateArm(Cpu);
     }
     // Covered clock MSR (IA32_TSC, MPERF, APERF, fixed counters 1/2) inside an
     // armed compensation window: synthesized so every clock agrees with the
@@ -595,7 +603,8 @@ static ULONG64 VmExitInjectUd(PPER_CPU_DATA Cpu, ULONG64 Reason)
         return VmExitFail(Cpu);
     }
     (VOID)VmxWrite(VMCS_ENTRY_EXCEPTION_ERROR_CODE, 0);
-    return VMEXIT_ACTION_RESUME;
+    // Same rationale as the #GP path: the fault must not carry exit latency.
+    return VmExitCompensateArm(Cpu);
 }
 
 // VMXON under the firmware VT-x-disabled story. The guest-visible CR4.VMXE is
@@ -796,6 +805,8 @@ ULONG64 VmExitDispatch(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     Cpu->ExitReasonValid = result == 0;
     Cpu->ExitReason = reason;
     Cpu->ExitGuestRax = GuestRax;
+    // Guest clock at dispatch: the reference point for the compensation debt.
+    Cpu->ExitEntryTsc = __rdtsc();
 
     if (result != 0) { return VmExitFail(Cpu); }
 

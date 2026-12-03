@@ -1,5 +1,9 @@
 #pragma once
-// CPUID ABI: EAX=leaf, ECX=command. Stop is asynchronous; QUERY reports state.
+// CPUID ABI: EAX=leaf, ECX=command, RDX=challenge nonce. Stop is asynchronous;
+// QUERY reports state. QUERY/STOP (and any signature answer) require RDX to
+// carry the per-load nonce from IOCTL_HV_CONTROL_NONCE; without it the leaf
+// falls through to genuine hardware values even while a console is attached.
+// The RIP-bound kernel-stub commands (0x8000000x) need no nonce.
 #define HV_CONTROL_LEAF 0x4D794856u
 #define HV_CONTROL_QUERY 0u
 #define HV_CONTROL_STOP 1u

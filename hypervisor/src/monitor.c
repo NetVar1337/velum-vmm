@@ -71,6 +71,7 @@ static KSPIN_LOCK g_MonitorLock;
 static volatile LONG g_MonitorReady;
 static volatile LONG g_ControlHandles;
 static ULONG g_DebugMask, g_ConsoleMask;
+static ULONG64 g_ControlNonce;
 static HV_RUNTIME_CONFIG g_Runtime = { .Version = HV_MONITOR_VERSION };
 static ULONG64 g_Head, g_Tail, g_Dropped, g_Sequence;
 static HV_MONITOR_EVENT g_Events[MONITOR_CAPACITY];
@@ -285,6 +286,10 @@ static NTSTATUS MonitorDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 status = MonitorRuntimeSet(buffer);
             } else { status = STATUS_BUFFER_TOO_SMALL; }
             SyscallControlRelease();
+        } else if (code == IOCTL_HV_CONTROL_NONCE && output >= sizeof(ULONG64)) {
+            *(ULONG64 *)buffer = g_ControlNonce;
+            bytes = sizeof(ULONG64);
+            status = STATUS_SUCCESS;
         } else if (code == IOCTL_HV_MONITOR_GET && output >= sizeof(HV_MONITOR_CONFIG)) {
             HV_MONITOR_CONFIG *config = buffer;
             KeAcquireSpinLock(&g_MonitorLock, &oldIrql);
@@ -390,6 +395,24 @@ static NTSTATUS MonitorDeriveName(PWCHAR DeviceBuffer, PWCHAR LinkBuffer)
     return STATUS_SUCCESS;
 }
 
+ULONG64 MonitorControlNonce(VOID)
+{
+    return g_ControlNonce;
+}
+
+// Per-load control-leaf challenge. Not a cryptographic secret — it only has
+// to be unguessable to guest code that has not attached to the device.
+static ULONG64 MonitorGenerateNonce(VOID)
+{
+    LARGE_INTEGER counter;
+    ULONG64 nonce;
+    counter = KeQueryPerformanceCounter(NULL);
+    nonce = (ULONG64)counter.QuadPart ^ __rdtsc() ^
+        ((ULONG64)(ULONG_PTR)&g_ControlNonce << 17) ^
+        ((ULONG64)(ULONG_PTR)&counter >> 3);
+    return nonce != 0 ? nonce : 0x9E3779B97F4A7C15ull;
+}
+
 NTSTATUS MonitorInitialize(PDRIVER_OBJECT DriverObject)
 {
     // The device and link names derive from the machine GUID (stealth_names.h):
@@ -400,6 +423,7 @@ NTSTATUS MonitorInitialize(PDRIVER_OBJECT DriverObject)
     UNICODE_STRING name, link, sddl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     NTSTATUS status;
     KeInitializeSpinLock(&g_MonitorLock);
+    g_ControlNonce = MonitorGenerateNonce();
     status = MonitorDeriveName(deviceBuffer, linkBuffer);
     if (!NT_SUCCESS(status)) { return status; }
     RtlInitUnicodeString(&name, deviceBuffer);

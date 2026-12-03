@@ -13,6 +13,7 @@ static const char *const g_DetailLabels[HV_MONITOR_TARGETS][12] = HV_DETAIL_LABE
 static HV_RUNTIME_CONFIG g_RuntimeView;
 static HANDLE g_Device = INVALID_HANDLE_VALUE;
 static HV_MONITOR_CONFIG g_Settings = { HV_MONITOR_VERSION, 0, 0, 0 };
+unsigned long long g_ControlNonce;
 typedef struct _CONSOLE_PROFILE {
     ULONG Magic, Version, Size, Abi, Targets, SelectedHooks, Checksum, Reserved;
     HV_LOG_FILTER Filters[HV_MONITOR_TARGETS];
@@ -58,6 +59,15 @@ static int OpenMonitor(int Report)
         }
         AppMonitorClose(); return 0;
     }
+    // Fetch the control-leaf challenge; without it the CPUID control channel
+    // stays genuine-valued even while this console is attached.
+    g_ControlNonce = 0;
+    if (!DeviceIoControl(g_Device, IOCTL_HV_CONTROL_NONCE, NULL, 0,
+        &g_ControlNonce, sizeof(g_ControlNonce), &bytes, NULL) ||
+        bytes != sizeof(g_ControlNonce) || g_ControlNonce == 0) {
+        if (Report) { puts("[ERROR] Control challenge unavailable; matching driver required."); }
+        AppMonitorClose(); return 0;
+    }
     // A console connection never restores log routes or enables saved hooks.
     g_Settings.DebugMask = g_Settings.ConsoleMask = 0;
     if (!Configure(0) || !ProfileInitialize()) { AppMonitorClose(); return 0; }
@@ -99,6 +109,7 @@ int AppProcessorIo(HV_PROCESSOR_CONFIG *Config, int Write)
 
 void AppMonitorClose(void)
 {
+    g_ControlNonce = 0;
     if (g_Device != INVALID_HANDLE_VALUE) { CloseHandle(g_Device); g_Device = INVALID_HANDLE_VALUE; }
 }
 

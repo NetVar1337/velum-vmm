@@ -90,6 +90,13 @@ static CONCEAL_CPUID_SAMPLE g_ConcealBaseline[MAXIMUM_PROCESSORS][CONCEAL_CPUID_
 static BOOLEAN g_ConcealCaptured;
 static BOOLEAN g_ConcealOuterHypervisor;
 static ULONG64 g_CpuidNativeCost = ~(ULONG64)0;
+// Single-shot CPUID cost distribution (min + spread) sampled on core 0. The
+// compensation window answers with a value drawn from this range instead of
+// one constant, so the synthesized cost carries silicon-like jitter.
+static ULONG64 g_CpuidCostMin;
+static ULONG64 g_CpuidCostSpread;
+#define CONCEAL_JITTER_SAMPLES     64u
+#define CONCEAL_JITTER_MAX_SPREAD  4000ull
 // Platform clock-capability snapshot for the compensation window (vmexit.c):
 // MPERF/APERF exist per CPUID.06H:ECX[0]; fixed counters 1/2 (core and
 // reference cycles) exist when CPUID.0AH:EDX[4:0] reports at least three.
@@ -121,6 +128,14 @@ ULONG ConcealCompensateCaps(VOID)
     return caps;
 }
 
+// A CPUID cost drawn from the sampled native distribution: min plus
+// entropy-modulated spread. Zero until ConcealCaptureAll has sampled.
+ULONG64 ConcealCpuidCostSample(ULONG64 Entropy)
+{
+    if (g_CpuidCostMin == 0 || g_CpuidCostMin == ~(ULONG64)0) { return 0; }
+    return g_CpuidCostMin + (Entropy % (g_CpuidCostSpread + 1));
+}
+
 // Arms the permanent IA32_FEATURE_CONTROL read interception on a freshly
 // allocated, zeroed MSR bitmap (read-low half, SDM Vol. 3C 24.6.9). Unlike the
 // TSC pair, which is armed only while an offset is active, this bit is never
@@ -132,10 +147,10 @@ VOID ConcealMsrBitmapPrepare(PVOID MsrBitmap)
         (UCHAR)(1u << (MSR_IA32_FEATURE_CONTROL % 8));
 }
 
+// Best-of-N windows of a tight CPUID(0) loop. Pre-emption and interrupts
+// only inflate a window, so the minimum is the true per-exit cost.
 static ULONG64 ConcealTimeCpuidLoop(VOID)
 {
-    // Best-of-N windows of a tight CPUID(0) loop. Pre-emption and interrupts
-    // only inflate a window, so the minimum is the true per-exit cost.
     int regs[4];
     ULONG w, i;
     ULONG64 best = ~(ULONG64)0;
@@ -152,6 +167,35 @@ static ULONG64 ConcealTimeCpuidLoop(VOID)
         if (per < best) { best = per; }
     }
     return best;
+}
+
+// Sample the single-shot CPUID cost distribution on the calling (core 0)
+// thread. Outliers only inflate the spread; it is clamped so a noisy boot
+// cannot make synthesized costs implausibly variable.
+static VOID ConcealSampleCpuidJitter(VOID)
+{
+    int regs[4];
+    ULONG64 min = ~(ULONG64)0, max = 0;
+    ULONG s;
+    for (s = 0; s < CONCEAL_JITTER_SAMPLES; ++s) {
+        ULONG64 t0, t1;
+        _mm_lfence();
+        t0 = __rdtsc();
+        __cpuidex(regs, 0, 0);
+        _mm_lfence();
+        t1 = __rdtsc();
+        if (t1 > t0) {
+            ULONG64 d = t1 - t0;
+            if (d < min) { min = d; }
+            if (d > max) { max = d; }
+        }
+    }
+    if (min == ~(ULONG64)0 || max < min) { return; }
+    g_CpuidCostMin = min;
+    g_CpuidCostSpread = max - min;
+    if (g_CpuidCostSpread > CONCEAL_JITTER_MAX_SPREAD) {
+        g_CpuidCostSpread = CONCEAL_JITTER_MAX_SPREAD;
+    }
 }
 
 static VOID ConcealSampleCore(ULONG Index)
@@ -202,7 +246,7 @@ NTSTATUS ConcealCaptureAll(VOID)
         ConcealSampleCore(i);
         // Native CPUID cost on core 0 only; the post-launch check re-measures
         // the same loop as the guest and logs the irreducible exit overhead.
-        if (i == 0) { g_CpuidNativeCost = ConcealTimeCpuidLoop(); }
+        if (i == 0) { g_CpuidNativeCost = ConcealTimeCpuidLoop(); ConcealSampleCpuidJitter(); }
         KeRevertToUserGroupAffinityThread(&previous);
     }
     g_ConcealCaptured = TRUE;

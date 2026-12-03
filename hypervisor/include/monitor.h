@@ -11,3 +11,9 @@ BOOLEAN MonitorMatchesView(const HV_LOG_VIEW *Event); // Guest PASSIVE or drain;
 
 ULONG MonitorPolicyAction(const HV_LOG_VIEW *Event, ULONG64 *RemoveAccess);
 BOOLEAN MonitorPolicyEnabled(ULONG Target);
+
+// Per-load random challenge for the CPUID control leaf. QUERY/STOP answers
+// require the caller to present this value in RDX, so an attached console no
+// longer makes the hypervisor identifiable (or stoppable) to arbitrary guest
+// code that merely polls the leaf. RIP-bound kernel stubs are unaffected.
+ULONG64 MonitorControlNonce(VOID);

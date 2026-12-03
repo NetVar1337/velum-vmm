@@ -75,6 +75,9 @@ typedef struct __declspec(align(64)) _PER_CPU_DATA {
     ULONG LaunchResult;
     ULONG64 ExitReason;
     ULONG64 ExitGuestRax;
+    // Guest clock at exit dispatch; the compensation window measures the exit
+    // round trip against this (vmexit.c).
+    ULONG64 ExitEntryTsc;
     BOOLEAN ExitReasonValid;
     BOOLEAN TransferCet;
     PHYSICAL_ADDRESS EptPml4Pa;

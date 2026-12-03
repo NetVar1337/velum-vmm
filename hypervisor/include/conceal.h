@@ -36,3 +36,8 @@ ULONG64 ConcealNativeCpuidCost(VOID);
 // readable (CPUID.06H:ECX[0]); bit 1: fixed counters 1/2 present
 // (CPUID.0AH:EDX[4:0] >= 3).
 ULONG ConcealCompensateCaps(VOID);
+
+// A CPUID cost drawn from the sampled native min/spread distribution, so
+// compensated windows do not all report one constant. Entropy modulates the
+// spread (the caller passes the current TSC). Zero until sampled.
+ULONG64 ConcealCpuidCostSample(ULONG64 Entropy);

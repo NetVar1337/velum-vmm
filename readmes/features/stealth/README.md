@@ -51,8 +51,13 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
   during the pre-launch load window the spoofed self-test vendor is served
   only to the probe stub's RIP — any other guest sees genuine zeros, so no
   racing detector can catch a vendor claim that contradicts the cleared bit.
-- The control leaf answers only while an administrative console is attached;
-  otherwise QUERY/STOP/unknown commands all return genuine hardware values.
+- The control leaf answers only for the attached console's nonce holder:
+  attaching fetches a per-load random challenge (`IOCTL_HV_CONTROL_NONCE`)
+  that control CPUIDs must present in RDX. Any other guest — even while a
+  console is attached — gets genuine hardware values for QUERY/STOP/unknown
+  commands, cannot identify the channel, and cannot issue STOP. RIP-bound
+  kernel stubs are serviced without the nonce; wrong-context probes of the
+  commit commands always fall through to genuine values.
 - `IA32_FEATURE_CONTROL` reads as locked with VMX-outside-SMX clear (a
   firmware VT-x-disabled story), `CR4.VMXE` writes are sticky in the shadow,
   and `VMXON` faults exactly as locked-off firmware would (`#UD`/`#GP(0)`).
@@ -60,16 +65,20 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
   bitmap except the FEATURE_CONTROL bit), so timestamp reads carry no exit
   cost and stay consistent with the interrupt clock and leaf-15 enumeration.
 - Clock compensation defeats the classic `RDTSC;CPUID;RDTSC` timing sandwich
-  *and* its cross-clock corroboration: every runtime guest CPUID opens a
-  short window covering every rate-based clock — RDTSC/RDTSCP and
-  `RDMSR(IA32_TSC)`, plus `IA32_MPERF`/`IA32_APERF` and fixed counters 1/2
-  where the CPU enumerates them — and each covered read inside the window is
-  answered as real-minus-debt, with the debt measured per exit against the
-  calibrated bare-metal CPUID cost. Every clock tells one coherent story, so
-  corroborating clocks agree with the compensated TSC instead of exposing it.
-  The window closes on the first read after a ~60 µs deadline; the TSC offset
-  field is never modified, no drift accumulates, and late reads get the real
-  clock, preserving monotonicity for unrelated readers.
+  *and* its cross-clock corroboration: every runtime guest CPUID — and every
+  intercepted `FEATURE_CONTROL` read or injected `#GP`/`#UD`, whose emulation
+  also costs an exit bare metal does not pay — opens a short window covering
+  every rate-based clock: RDTSC/RDTSCP and `RDMSR(IA32_TSC)`, plus
+  `IA32_MPERF`/`IA32_APERF` and fixed counters 1/2 where the CPU enumerates
+  them. Each covered read inside the window is answered as real-minus-debt,
+  with the debt measured per exit against a cost drawn from the *sampled
+  native CPUID cost distribution* (min plus jittered spread), so repeated
+  measurements see silicon-like variance rather than one constant. Every
+  clock tells one coherent story, so corroborating clocks agree with the
+  compensated TSC instead of exposing it. The window closes on the first read
+  after a ~60 µs deadline; the TSC offset field is never modified, no drift
+  accumulates, and late reads get the real clock, preserving monotonicity for
+  unrelated readers.
 - No CR3/DR/IO/INVLPG/PAUSE/MWAIT/descriptor-table exiting; external
   interrupts are delivered natively; EPT + VPID keep translation behavior
   coherent.
@@ -113,11 +122,12 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
   compensated values themselves. Closing the retirement/LBR/MMIO surface
   means virtualizing the PMU and platform timers coherently — a product-sized
   effort and a much larger exit surface, which is its own detection signal.
-- **FEATURE_CONTROL read cost.** The locked-off firmware story requires
-  intercepting that MSR read, so a detector that *times* `RDMSR(0x3A)` sees
-  exit latency. The alternative story (VT-x enabled-but-idle) trades this for
-  a VMXON that cannot succeed; the current choice favors the cheap, common
-  probe over the exotic one.
+- **FEATURE_CONTROL / fault-loop timing.** Single `RDMSR(0x3A)` and
+  `VMXON`-fault sandwiches are compensated like CPUID, but a tight *loop* of
+  intercepted MSR reads or fault injections accumulates real exit cost that
+  one outer timestamp pair exposes. The locked-off firmware story requires
+  intercepting that MSR read; the alternative story (VT-x enabled-but-idle)
+  trades this for a VMXON that cannot succeed.
 - **Hooked-entry latency.** With EPT hooks enabled, the first execution and
   any data access on a shadowed page pay violation + MTF round trips. Keep
   hooks off when observing timing-sensitive workloads; hooks are off by

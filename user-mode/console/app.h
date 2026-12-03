@@ -42,3 +42,10 @@ int AppCleanPath(WCHAR *Path);
 int AppProcessorIo(HV_PROCESSOR_CONFIG *Config, int Write);
 void AppCpuidMenu(void);
 void AppTscMenu(void);
+
+// Control-leaf CPUID carrying the challenge nonce in RDX (control.asm).
+void HvControlCpuid(int *Regs, unsigned Leaf, unsigned Command,
+    unsigned long long Nonce);
+// Per-load control-leaf challenge, fetched on monitor attach; zero when not
+// attached (control answers then require nothing this console can provide).
+extern unsigned long long g_ControlNonce;

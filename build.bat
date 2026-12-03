@@ -76,10 +76,12 @@ link.exe /nologo /WX /driver /subsystem:native,10.00 /machine:x64 /entry:GsDrive
     ntoskrnl.lib hal.lib BufferOverflowK.lib Wdmsec.lib Aux_Klib.lib
 if errorlevel 1 goto :error
 echo [3/5] Building user-mode console
+ml64.exe /nologo /c /W3 /WX %HV_ASM_DEBUG% /Fo"%HV_STAGE%\Console\control.obj" user-mode\console\control.asm
+if errorlevel 1 goto :error
 cl.exe /nologo /TC /std:c11 /W4 /WX /O2 /GS /MT /Ishared %HV_C_DEBUG% ^
     /Fo"%HV_STAGE%\Console\\" /Fe"%HV_STAGE%\velum-console.exe" ^
     user-mode\console\main.c user-mode\console\cpuid.c user-mode\console\service.c user-mode\console\monitor.c user-mode\console\input.c user-mode\console\processor.c ^
-    /link advapi32.lib ntdll.lib %HV_LINK_DEBUG% /pdb:"%HV_STAGE%\velum-console.pdb" /nocoffgrpinfo /incremental:no /opt:ref /opt:icf ^
+    /link "%HV_STAGE%\Console\control.obj" advapi32.lib ntdll.lib %HV_LINK_DEBUG% /pdb:"%HV_STAGE%\velum-console.pdb" /nocoffgrpinfo /incremental:no /opt:ref /opt:icf ^
     /nxcompat /dynamicbase /manifest:embed "/manifestuac:level='requireAdministrator' uiAccess='false'"
 if errorlevel 1 goto :error
 echo [4/5] Verifying PE headers
@@ -104,7 +106,7 @@ if /i "%~1"=="diagnostic" (
 )
 rem Only known artifacts are removed. Empty-directory removal is non-recursive.
 for %%M in (%HV_MODULES% vmx) do del /q "%HV_STAGE%\Hypervisor\%%M.obj" >nul 2>&1
-for %%M in (main cpuid service monitor input processor) do del /q "%HV_STAGE%\Console\%%M.obj" >nul 2>&1
+for %%M in (main cpuid service monitor input processor control) do del /q "%HV_STAGE%\Console\%%M.obj" >nul 2>&1
 for %%F in (velum.sys velum-console.exe velum.sys.headers.txt velum-console.exe.headers.txt driver.rsp) do del /q "%HV_STAGE%\%%F" >nul 2>&1
 for %%D in (Hypervisor Console Temp) do rd "%HV_STAGE%\%%D" 2>nul
 rd "%HV_STAGE%" 2>nul

@@ -61,7 +61,7 @@ int AppVerify(void)
                 }
             }
         }
-        __cpuidex(control, HV_CONTROL_LEAF, HV_CONTROL_QUERY);
+        HvControlCpuid(control, HV_CONTROL_LEAF, HV_CONTROL_QUERY, g_ControlNonce);
         if (!SetThreadAffinityMask(GetCurrentThread(), previous)) {
             AppError("Restore thread affinity", GetLastError()); return 1;
         }
@@ -111,12 +111,12 @@ int AppShutdown(void)
             if (!(mask & bit)) { continue; }
             previous = SetThreadAffinityMask(GetCurrentThread(), bit);
             if (!previous) { AppError("Pin shutdown thread", GetLastError()); return 1; }
-            __cpuidex(control, HV_CONTROL_LEAF, HV_CONTROL_QUERY);
+            HvControlCpuid(control, HV_CONTROL_LEAF, HV_CONTROL_QUERY, g_ControlNonce);
             __cpuidex(vendor, 0x40000000, 0);
             mismatch = !ControlMatches(control) && VendorMatches(vendor);
             if (ControlMatches(control)) {
                 ++active;
-                __cpuidex(control, HV_CONTROL_LEAF, HV_CONTROL_STOP);
+                HvControlCpuid(control, HV_CONTROL_LEAF, HV_CONTROL_STOP, g_ControlNonce);
                 requested = 1;
             }
             if (!SetThreadAffinityMask(GetCurrentThread(), previous)) {

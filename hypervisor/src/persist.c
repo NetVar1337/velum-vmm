@@ -9,6 +9,7 @@
 #include "filter.h"
 #include "processor.h"
 #include "conceal.h"
+#include "monitor.h"
 
 #define PERSIST_TAG 'NcoM'
 volatile LONG g_PersistActive = HV_STATE_STARTING;
@@ -204,9 +205,11 @@ ULONG64 PersistHandleControl(PPER_CPU_DATA Cpu)
     ULONG command = (ULONG)Cpu->GuestRegs.Rcx;
     ULONG64 rip = 0, cs = 0;
     // Concealment: guest-issued requests must not reach the signature
-    // response while no console is attached. Authenticated kernel stubs
-    // (CPL0 + RIP-bound, issued by this driver's own text) stay serviced.
+    // response while no console is attached, and even then only for the
+    // nonce holder. Authenticated kernel stubs (CPL0 + RIP-bound, issued by
+    // this driver's own text) stay serviced without a nonce.
     BOOLEAN concealed = g_ControlConcealed != 0;
+    BOOLEAN nonceOk = Cpu->GuestRegs.Rdx == MonitorControlNonce();
     if (command >= HV_CONTROL_HOOK_COMMIT && command <= HV_CONTROL_PROCESSOR_COMMIT) {
         NTSTATUS status = STATUS_ACCESS_DENIED;
         if (VmxRead(VMCS_GUEST_RIP, &rip) != 0 || VmxRead(VMCS_GUEST_CS_SELECTOR, &cs) != 0) {
@@ -218,7 +221,9 @@ ULONG64 PersistHandleControl(PPER_CPU_DATA Cpu)
             else if (command == HV_CONTROL_HOOK_REMOVE) { status = HookRemoveCommitOneCore(Cpu); }
             else if (command == HV_CONTROL_EPT_RESTORE) { status = EptRestoreLargePage(Cpu, Cpu->GuestRegs.Rdx); }
             else { status = ProcessorCommitCurrent(Cpu); }
-        } else if (concealed) {
+        } else {
+            // Wrong context: always fall through to genuine hardware values.
+            // Answering (even with a denial) would identify the channel.
             return 0;
         }
         Cpu->GuestRegs.Rax = (ULONG)status;
@@ -238,9 +243,13 @@ ULONG64 PersistHandleControl(PPER_CPU_DATA Cpu)
             (VOID)PersistPrepareNative(Cpu);
             return 1;
         }
-        if (concealed) { return 0; }
-    } else if (concealed) {
-        // QUERY, STOP and unknown commands: genuine leaf, no signature reply.
+        // Wrong context: genuine fall-through, as above.
+        return 0;
+    }
+    if (concealed || !nonceOk) {
+        // QUERY, STOP and unknown commands from anyone but the attached,
+        // nonce-holding console: genuine leaf, no signature reply. This also
+        // keeps arbitrary guest code from issuing STOP while a console is up.
         return 0;
     }
     if (command == HV_CONTROL_STOP) {
