@@ -20,7 +20,9 @@ int AppChoice(const char *Prompt, int Minimum, int Maximum);
 int AppVerify(void);
 int AppShutdown(void);
 int AppRemoveService(void);
+int AppServiceRunning(void);
 void AppMonitorMenu(void);
+int AppMonitorOpen(int Report);
 void AppMonitorClose(void);
 
 void AppHeading(const char *Text);

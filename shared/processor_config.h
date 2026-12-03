@@ -18,21 +18,16 @@ typedef struct _HV_PROCESSOR_CONFIG {
     HV_CPUID_RULE Rules[HV_CPUID_RULES];
 } HV_PROCESSOR_CONFIG;
 
+// Concealment baseline: no identity overrides at rest. Every guest-visible
+// leaf passes through with genuine hardware values; the operator can still
+// add rules (e.g. a demo vendor) through the console at any time. Resetting
+// to these defaults restores the genuine identity.
 static __inline void HvProcessorDefaults(HV_PROCESSOR_CONFIG *Config)
 {
     HV_PROCESSOR_CONFIG defaults = {0};
     defaults.Version = HV_PROCESSOR_VERSION;
     defaults.CpuidEnabled = 1;
-    defaults.RuleCount = 2;
-    defaults.Rules[0].Leaf = 0x40000000u;
-    defaults.Rules[0].RegisterMask = 15;
-    defaults.Rules[0].Values[0] = 0x40000001u;
-    defaults.Rules[0].Values[1] = 0x756C6556u;
-    defaults.Rules[0].Values[2] = 0x20202020u;
-    defaults.Rules[0].Values[3] = 0x2020206Du;
-    defaults.Rules[1].Leaf = 0x40000001u;
-    defaults.Rules[1].RegisterMask = 1;
-    defaults.Rules[1].Values[0] = 0x7648794Du;
+    defaults.RuleCount = 0;
     *Config = defaults;
 }
 

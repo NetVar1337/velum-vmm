@@ -27,9 +27,10 @@ CET state transfer, event reinjection and translation-cache management.
 | Access reduction | Remove explicit requested rights for NtCreateFile, NtOpenFile, NtCreateSection, NtOpenProcess and NtDuplicateObject |
 | Kernel observation | Follow pool allocation/free, memory mapping and copy inputs; inspect module/tag summaries |
 | Logging | Choose live-console or DebugView output and configure per-target filters |
-| CPUID | Apply and query identity rules, then restore the defaults |
+| CPUID | Genuine identity by default; apply and query optional rules, then restore defaults |
 | TSC | Apply a fixed signed offset with deadline translation and reset to zero |
 | Lifecycle | Check each participating CPU and return Windows to native execution through the shutdown flow |
+| Concealment | Guest-visible CPUID stays bare-metal consistent; the control leaf answers only while an administrative console is attached |
 
 The target catalog contains **12 Nt routines and 12 Ex/Mm routines**. The console resolves
 available exports and shared entry addresses on the running kernel. See the

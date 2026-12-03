@@ -448,9 +448,11 @@ Console profiles preserve selected preferences, not all driver state. Policy, ru
 
 The handler executes the requested leaf/subleaf and applies implemented adjustments. A reserved control leaf is handled separately. Privileged mutation commands validate their internal entry context; the public menu is not an arbitrary VMCS-writing interface.
 
-Editable identity rules are limited to 16 exact leaf/subleaf entries and restricted identity fields. Feature, topology and frequency claims are not arbitrary overrides. Guest leaf-1 VMX and hypervisor-present bits are cleared as baseline behavior, independently of optional identity rules. The control interface and default vendor identity remain part of the documented CPUID behavior.
+Editable identity rules are limited to 16 exact leaf/subleaf entries and restricted identity fields. Feature, topology and frequency claims are not arbitrary overrides. Guest leaf-1 handling is baseline behavior, independent of optional identity rules: the hypervisor-present bit (ECX bit 31) is cleared, matching bare metal, while the VMX capability bit (ECX bit 5) passes through genuinely; a guest VMXON attempt still exits and receives #UD. Default identity rules are empty, so every editable leaf returns hardware values until an operator configures overrides.
 
-The recorded demonstration changed the hypervisor vendor to `VelumLabDemo`, applied it, queried the live leaf, then reset and applied defaults. Reset restored the Velum defaults; it did not disable all overrides.
+The control leaf remains part of the CPUID ABI but is concealed while no administrative console is attached: unauthenticated QUERY/STOP requests and unknown commands fall through to genuine values, so guest leaf enumeration observes bare-metal behavior. Opening the control device unconceals the channel; the last handle close restores concealment. The CPL0 commit commands and the shutdown handshake are authenticated by entry RIP and CPL and are serviced regardless of concealment.
+
+The recorded demonstration changed the hypervisor vendor to `VelumLabDemo`, applied it, queried the live leaf, then reset and applied defaults. That capture predates the concealment baseline; resetting now restores the genuine identity (no overrides) without disabling the rule mechanism.
 
 ### A fixed offset is not exit compensation
 

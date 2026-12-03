@@ -27,20 +27,28 @@ static int PolicyIo(HV_POLICY_CONFIG *Policy, int Write);
 _Static_assert(sizeof(HV_MONITOR_EVENT) == 3376, "monitor ABI size");
 _Static_assert(offsetof(HV_MONITOR_EVENT, Raw) == 1328, "monitor ABI offset");
 
-static int OpenMonitor(void)
+// Opening the control device also unconceals the CPUID control channel for
+// this handle's lifetime (the driver reconceals it on the last close).
+// Report = 0 suppresses the failure diagnostics for flows that decide
+// themselves what an unavailable device means.
+static int OpenMonitor(int Report)
 {
     DWORD bytes;
     if (g_Device != INVALID_HANDLE_VALUE) { return 1; }
     g_Device = CreateFileW(HV_MONITOR_DEVICE, GENERIC_READ | GENERIC_WRITE, 0,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_Device == INVALID_HANDLE_VALUE) {
-        AppError("Open monitor (run as administrator; only one console may connect)", GetLastError());
+        if (Report) {
+            AppError("Open monitor (run as administrator; only one console may connect)", GetLastError());
+        }
         return 0;
     }
     if (!DeviceIoControl(g_Device, IOCTL_HV_MONITOR_GET, NULL, 0, &g_Settings,
         sizeof(g_Settings), &bytes, NULL) || bytes != sizeof(g_Settings) ||
         g_Settings.Version != HV_MONITOR_VERSION) {
-        puts("[ERROR] Monitor protocol unavailable or incompatible. Load the matching driver.");
+        if (Report) {
+            puts("[ERROR] Monitor protocol unavailable or incompatible. Load the matching driver.");
+        }
         AppMonitorClose(); return 0;
     }
     // A console connection never restores log routes or enables saved hooks.
@@ -60,10 +68,16 @@ static int Configure(int Capturing)
     return 1;
 }
 
+// Public wrapper: attach the console (and unconceal the control channel).
+int AppMonitorOpen(int Report)
+{
+    return OpenMonitor(Report);
+}
+
 int AppProcessorIo(HV_PROCESSOR_CONFIG *Config, int Write)
 {
     DWORD bytes = 0;
-    if (!OpenMonitor()) { return 0; }
+    if (!OpenMonitor(1)) { return 0; }
     if (!DeviceIoControl(g_Device, Write ? IOCTL_HV_PROCESSOR_SET : IOCTL_HV_PROCESSOR_GET,
         Config, sizeof(*Config), Write ? NULL : Config, Write ? 0 : sizeof(*Config),
         &bytes, NULL)) {
@@ -284,7 +298,7 @@ static int RuntimeWrite(HV_RUNTIME_CONFIG *Config)
 void AppMonitorSummary(void)
 {
     ULONG i, hooks = 0;
-    if (!OpenMonitor() || !RuntimeRead(&g_RuntimeView)) {
+    if (!OpenMonitor(1) || !RuntimeRead(&g_RuntimeView)) {
         puts("  Driver unavailable."); return;
     }
     for (i = 0; i < HV_MONITOR_TARGETS; ++i) {
@@ -375,7 +389,7 @@ static void ImportPaths(HV_RUNTIME_CONFIG *Config)
 void AppFilesMenu(void)
 {
     ULONG page = 0;
-    if (!OpenMonitor()) { AppPause(); return; }
+    if (!OpenMonitor(1)) { AppPause(); return; }
     for (;;) {
         ULONG i, first, end;
         int choice;
@@ -905,7 +919,7 @@ static void KernelStatsMenu(void)
 void AppMonitorMenu(void)
 {
     ULONG i, bits, count, targets[HV_MONITOR_TARGETS];
-    if (!OpenMonitor()) { AppPause(); return; }
+    if (!OpenMonitor(1)) { AppPause(); return; }
     for (;;) {
         int selection, action, route;
         if (!RuntimeRead(&g_RuntimeView)) { AppPause(); return; }

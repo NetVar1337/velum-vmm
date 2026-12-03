@@ -187,7 +187,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     HV_INFO("START: entering persistent launch\n");
     status = PersistLaunchAllCores();
     if (!NT_SUCCESS(status)) { goto Failed; }
-    HV_INFO("VMX: persistent launch complete on %lu core(s); CPUID control leaf 0x%08X\n",
+    HV_INFO("VMX: persistent launch complete on %lu core(s); CPUID control leaf 0x%08X "
+        "concealed until an administrative console attaches\n",
         g_CpuCount, HV_CONTROL_LEAF);
 
     // Publish runtime control with no syscall hooks installed.

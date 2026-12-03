@@ -30,12 +30,26 @@ for its leaves. No missing CPU instruction support is synthesized.
 
 ## Lifetime and verification
 
-Defaults enable Velum vendor/interface overrides. OFF passes the editable
-identity queries through; existing leaf-1 hypervisor/VMX-bit handling remains.
-Rules configure live CPUID identity responses. OS-cached strings may retain
-their earlier values. Dashboard Diagnostics checks
-applied rules across CPUs; an arbitrary single-thread query only observes its
-current CPU.
+Defaults are the genuine identity: no rule overrides are configured, so every
+editable leaf returns hardware values. Leaf-1 handling stays in place
+independently of the rules: the hypervisor-present bit (ECX bit 31) is cleared,
+matching bare metal, and the VMX capability bit (ECX bit 5) passes through
+genuinely. OFF also passes the editable identity queries through; the
+difference is only whether added rules take effect. Rules configure live CPUID
+identity responses. OS-cached strings may retain their earlier values.
+Dashboard Diagnostics checks applied rules across CPUs; an arbitrary
+single-thread query only observes its current CPU.
+
+## Control-channel concealment
+
+The reserved control leaf is part of the driver's CPUID ABI, but it is
+concealed while no administrative console is attached: guest queries and stop
+requests fall through to genuine hardware values, and no signature is
+returned. Opening the console's control device unconceals the channel for that
+handle's lifetime; closing the last handle restores concealment. The CPL0
+commit commands used by the driver's own kernel stubs are authenticated by
+entry RIP and remain serviced either way. This keeps guest-side leaf
+enumeration consistent with bare metal while the console is not running.
 
 Applied settings survive console reconnect, reset on driver reload, and are not
 stored in the filter profile. CPUID Apply/Reset leaves TSC settings unchanged.
@@ -43,7 +57,8 @@ Changing VMware's boot-time `hypervisor.cpuid.v0` is a separate operation.
 
 Implementation: [console](../../../user-mode/console/processor.c),
 [rule contract](../../../shared/processor_config.h),
-[CPUID handler](../../../hypervisor/src/vmexit.c).
+[CPUID handler](../../../hypervisor/src/vmexit.c),
+[control gating](../../../hypervisor/src/persist.c).
 
 ## Recorded example
 
@@ -52,6 +67,9 @@ See the [session manifest](../../../assets/capture-manifest.md) for environment 
 
 ### CPUID apply and reset
 
-A live vendor query changes to VelumLabDemo and returns to the Velum default after Reset/Apply. Reset does not turn overrides OFF. The GIF presents the captured states in chronological order.
+A live vendor query changes to VelumLabDemo and returns to the default identity
+after Reset/Apply. The capture predates the concealment baseline: defaults now
+restore the genuine identity rather than the earlier Velum vendor string. The GIF
+presents the captured states in chronological order.
 
 ![CPUID apply and reset](../../../assets/demos/06-cpuid-apply-reset.gif)

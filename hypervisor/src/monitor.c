@@ -4,6 +4,7 @@
 #include "syscall.h"
 #include "filter.h"
 #include "processor.h"
+#include "persist.h"
 #include <wdmsec.h>
 #define HV_UPCASE(c) RtlUpcaseUnicodeChar(c)
 #include "telemetry_match.h"
@@ -67,6 +68,7 @@ BOOLEAN MonitorMatches(const HV_MONITOR_EVENT *Event)
 static PDEVICE_OBJECT g_MonitorDevice;
 static KSPIN_LOCK g_MonitorLock;
 static volatile LONG g_MonitorReady;
+static volatile LONG g_ControlHandles;
 static ULONG g_DebugMask, g_ConsoleMask;
 static HV_RUNTIME_CONFIG g_Runtime = { .Version = HV_MONITOR_VERSION };
 static ULONG64 g_Head, g_Tail, g_Dropped, g_Sequence;
@@ -157,7 +159,16 @@ static NTSTATUS MonitorDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     if (stack->MajorFunction == IRP_MJ_CREATE) {
         status = stack->FileObject->FileName.Length == 0 && g_MonitorReady ?
             STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+        if (status == STATUS_SUCCESS) {
+            // An attached administrative console unconceals the CPUID control
+            // channel; the last close restores guest-invisible concealment.
+            InterlockedIncrement(&g_ControlHandles);
+            InterlockedExchange(&g_ControlConcealed, 0);
+        }
     } else if (stack->MajorFunction == IRP_MJ_CLOSE) {
+        if (InterlockedDecrement(&g_ControlHandles) == 0) {
+            InterlockedExchange(&g_ControlConcealed, 1);
+        }
         status = STATUS_SUCCESS;
     } else if (stack->MajorFunction == IRP_MJ_CLEANUP) {
         // Disconnect stops all log delivery; explicit hook state is retained.

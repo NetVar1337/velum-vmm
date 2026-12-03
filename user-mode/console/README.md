@@ -15,3 +15,8 @@ request policies, CPUID identity rules and TSC offsets.
 Run the matching `velum-console.exe` as administrator after loading the driver.
 Use `velum-console.exe status` for status and `velum-console.exe remove` for the
 shutdown and service-removal flow. Closing the viewer leaves active hooks installed.
+
+Attaching the console also unconceals the CPUID control leaf for the lifetime of
+the connection; while no console is attached, guest queries of that leaf return
+genuine hardware values. `stop` and `remove` open the control device before
+issuing CPUID requests, so close any other attached console first.

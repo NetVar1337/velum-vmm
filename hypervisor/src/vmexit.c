@@ -171,15 +171,20 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     ULONG64 rip = 0;
     ULONG64 length = 0;
 
-    if (Cpu->Persist.Launched && (ULONG)leaf == HV_CONTROL_LEAF) {
-        return PersistHandleControl(Cpu);
+    if (Cpu->Persist.Launched && (ULONG)leaf == HV_CONTROL_LEAF &&
+        PersistHandleControl(Cpu) != 0) {
+        return VMEXIT_ACTION_RESUME;
     }
+    // A concealed control channel (or a non-control leaf) continues below:
+    // the guest sees genuine hardware values for this CPUID.
     __cpuidex(regs, leaf, subleaf);
     // SDM Vol. 2A CPUID: 15h/16h intentionally pass through, including unknowns.
 
     if (leaf == 1) {
-        if (Cpu->Persist.Launched) { regs[2] &= ~(1u << 5); } // no nested VMX
-        regs[2] &= 0x7FFFFFFF;                    // clear ECX bit 31 (hypervisor present)
+        // Concealment baseline: ECX bit 31 (hypervisor present) is cleared,
+        // matching bare metal. The VMX capability bit (ECX bit 5) is left
+        // genuine; a guest VMXON attempt still exits and takes #UD below.
+        regs[2] &= 0x7FFFFFFF;
     } else if (!Cpu->Persist.Launched && leaf == 0x40000000) {
         regs[0] = (int)HV_HYPERVISOR_MAX_LEAF;    // EAX = max hypervisor leaf
         regs[1] = (int)HV_HYPERVISOR_VENDOR_EBX;  // EBX = "Velu"

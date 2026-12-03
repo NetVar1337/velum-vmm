@@ -1,5 +1,31 @@
 #include "app.h"
 
+// 1 = the Velum driver service exists and is executing (any non-stopped
+// state), 0 = missing or stopped (the hypervisor cannot be running),
+// -1 = the state could not be determined. Used by the shutdown flow to
+// distinguish an idle machine from a running-but-unreachable driver.
+int AppServiceRunning(void)
+{
+    SC_HANDLE manager, service;
+    SERVICE_STATUS_PROCESS state;
+    DWORD bytes;
+    int running = -1;
+    manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager) { return -1; }
+    service = OpenServiceW(manager, L"Velum", SERVICE_QUERY_STATUS);
+    if (!service) {
+        running = GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ? 0 : -1;
+        CloseServiceHandle(manager);
+        return running;
+    }
+    if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (LPBYTE)&state, sizeof(state), &bytes)) {
+        running = state.dwCurrentState != SERVICE_STOPPED;
+    }
+    CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    return running;
+}
+
 int AppRemoveService(void)
 {
     SC_HANDLE manager, service;

@@ -65,11 +65,12 @@ int AppVerify(void)
         if (!SetThreadAffinityMask(GetCurrentThread(), previous)) {
             AppError("Restore thread affinity", GetLastError()); return 1;
         }
-        flagsOk = ((unsigned)leaf1[2] & ((1u << 31) | (1u << 5))) == 0;
+        flagsOk = ((unsigned)leaf1[2] & (1u << 31)) == 0;
         controlOk = ControlMatches(control) && control[1] == HV_STATE_RUNNING &&
             (unsigned)control[3] == expected;
         printf("CPU %02u  %s\n", cpu, flagsOk && rulesOk && controlOk ? "[PASS]" : "[FAIL / NOT RUNNING]");
-        printf("  00000001 ECX=%08X  hypervisor/VMX bits clear: %s\n", (unsigned)leaf1[2], flagsOk ? "PASS" : "FAIL");
+        printf("  00000001 ECX=%08X  hypervisor-present bit clear: %s (VMX bit genuine)\n",
+            (unsigned)leaf1[2], flagsOk ? "PASS" : "FAIL");
         printf("  Applied CPUID rules: %s (%lu configured)\n",
             !config.CpuidEnabled ? "OFF / passthrough" : rulesOk ? "PASS" : "FAIL", config.RuleCount);
         printf("  Control ABI=%d state=%d cores=%d: %s\n", control[2], control[1], control[3], controlOk ? "PASS" : "FAIL");
@@ -86,6 +87,17 @@ int AppShutdown(void)
     ULONGLONG deadline;
     unsigned active;
     int requested = 0;
+    // The CPUID control channel is concealed while no console is attached.
+    // A stopped or missing driver means the hypervisor cannot be running;
+    // otherwise attach first so the CPUID requests below are answered.
+    if (AppServiceRunning() == 0) {
+        puts("[OK] No matching hypervisor found on any processor.");
+        return 0;
+    }
+    if (!AppMonitorOpen(0)) {
+        puts("[ERROR] Control device unavailable; the CPUID shutdown was not attempted.");
+        return 1;
+    }
     if (!ProcessorMask(&mask)) { return 1; }
     InterlockedExchange(&g_Interrupted, 0);
     puts("[SHUTDOWN] Requesting CPUID shutdown and checking every processor...");
@@ -116,11 +128,13 @@ int AppShutdown(void)
         if (!active) {
             puts(requested ? "[OK] Hypervisor shutdown verified on every processor. Windows continues running." :
                 "[OK] No matching hypervisor found on any processor.");
+            AppMonitorClose();
             return 0;
         }
-        if (g_Interrupted) { puts("Shutdown wait cancelled; no service removal attempted."); return 1; }
+        if (g_Interrupted) { puts("Shutdown wait cancelled; no service removal attempted."); AppMonitorClose(); return 1; }
         Sleep(100);
     } while (GetTickCount64() < deadline);
     puts("[ERROR] Shutdown timed out. Velum was not stopped or deleted.");
+    AppMonitorClose();
     return 1;
 }

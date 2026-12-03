@@ -11,6 +11,8 @@
 
 #define PERSIST_TAG 'rPvH'
 volatile LONG g_PersistActive = HV_STATE_STARTING;
+// Concealed until an administrative console attaches (monitor.c toggles it).
+volatile LONG g_ControlConcealed = 1;
 static EX_PUSH_LOCK g_LifecycleLock = { 0 };
 
 VOID PersistAcquire(VOID)
@@ -197,6 +199,10 @@ ULONG64 PersistHandleControl(PPER_CPU_DATA Cpu)
 {
     ULONG command = (ULONG)Cpu->GuestRegs.Rcx;
     ULONG64 rip = 0, cs = 0;
+    // Concealment: guest-issued requests must not reach the signature
+    // response while no console is attached. Authenticated kernel stubs
+    // (CPL0 + RIP-bound, issued by this driver's own text) stay serviced.
+    BOOLEAN concealed = g_ControlConcealed != 0;
     if (command >= HV_CONTROL_HOOK_COMMIT && command <= HV_CONTROL_PROCESSOR_COMMIT) {
         NTSTATUS status = STATUS_ACCESS_DENIED;
         if (VmxRead(VMCS_GUEST_RIP, &rip) != 0 || VmxRead(VMCS_GUEST_CS_SELECTOR, &cs) != 0) {
@@ -208,10 +214,12 @@ ULONG64 PersistHandleControl(PPER_CPU_DATA Cpu)
             else if (command == HV_CONTROL_HOOK_REMOVE) { status = HookRemoveCommitOneCore(Cpu); }
             else if (command == HV_CONTROL_EPT_RESTORE) { status = EptRestoreLargePage(Cpu, Cpu->GuestRegs.Rdx); }
             else { status = ProcessorCommitCurrent(Cpu); }
+        } else if (concealed) {
+            return 0;
         }
         Cpu->GuestRegs.Rax = (ULONG)status;
         if (VmxWrite(VMCS_GUEST_RIP, rip + 2) != 0) { PersistFatal(Cpu, 0x107); }
-        return 0;
+        return 1;
     }
     if (command == HV_CONTROL_LEAVE_CORE) {
         if (VmxRead(VMCS_GUEST_RIP, &rip) != 0 || VmxRead(VMCS_GUEST_CS_SELECTOR, &cs) != 0) {
@@ -220,10 +228,16 @@ ULONG64 PersistHandleControl(PPER_CPU_DATA Cpu)
         if ((cs & 3) == 0 && rip == (ULONG64)(ULONG_PTR)HvShutdownCpuid &&
             g_PersistActive == HV_STATE_STOPPING) {
             // Let a queued NMI run before the final, two-instruction handshake.
-            if (Cpu->Persist.PendingNmi) { return 0; }
+            if (Cpu->Persist.PendingNmi) { return 1; }
             if (!NT_SUCCESS(TscSetOffsetCurrent(Cpu, FALSE, 0))) { PersistFatal(Cpu, 0x312); }
-            return PersistPrepareNative(Cpu);
+            // All PersistPrepareNative failures are PersistFatal; success resumes.
+            (VOID)PersistPrepareNative(Cpu);
+            return 1;
         }
+        if (concealed) { return 0; }
+    } else if (concealed) {
+        // QUERY, STOP and unknown commands: genuine leaf, no signature reply.
+        return 0;
     }
     if (command == HV_CONTROL_STOP) {
         (VOID)InterlockedCompareExchange(&g_PersistActive,
@@ -236,7 +250,7 @@ ULONG64 PersistHandleControl(PPER_CPU_DATA Cpu)
     if (VmxRead(VMCS_GUEST_RIP, &rip) != 0 || VmxWrite(VMCS_GUEST_RIP, rip + 2) != 0) {
         PersistFatal(Cpu, 0x102);
     }
-    return 0;
+    return 1;
 }
 
 __declspec(noreturn) VOID PersistFatal(PPER_CPU_DATA Cpu, ULONG64 Reason)

@@ -192,6 +192,7 @@ C:\Velum\velum-console.exe remove
 ```
 
 This uses the project's shutdown handshake before stopping/deleting the service.
+The command opens the control device first, so close any other attached console.
 Wait for completion. Closing the console is not shutdown. After the experiment,
 restore the VM snapshot or restore its previous boot/security settings. Where
 the original hypervisor boot policy was Auto:

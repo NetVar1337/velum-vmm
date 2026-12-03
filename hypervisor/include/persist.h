@@ -16,6 +16,15 @@
 // Global flag: 1 once the persistent launch has begun (Windows is the guest).
 extern volatile LONG g_PersistActive;
 
+// CPUID control-channel concealment. 1 while no administrative console is
+// attached: the unauthenticated QUERY/STOP requests and the signature
+// response fall through to genuine CPUID values, so guest code probing the
+// control leaf observes bare-metal behavior. The CPL0 RIP-authenticated
+// commit commands and the shutdown handshake remain serviced. The monitor
+// device clears this on IRP_MJ_CREATE and restores it on the last
+// IRP_MJ_CLOSE (persist.c owns the value; monitor.c toggles it).
+extern volatile LONG g_ControlConcealed;
+
 // Launch a persistent VM on every core (APs first, BSP last). Returns on the BSP
 // after every core is a guest. Not re-entrant; on partial failure it shuts down
 // already-launched cores and returns an error.
@@ -33,6 +42,9 @@ extern VOID HvPersistentShutdown(VOID);                   // VMCALLs with the ma
 NTSTATUS PersistAllocate(VOID);
 VOID PersistFree(VOID);
 VOID PersistPoll(VOID);
+// CPUID control leaf. Returns 1 when the request was consumed (the caller
+// resumes the guest), 0 when the concealed channel lets it fall through to
+// generic genuine-leaf servicing. Never logs, allocates or blocks.
 ULONG64 PersistHandleControl(struct _PER_CPU_DATA *Cpu);
 ULONG64 PersistPrepareNative(struct _PER_CPU_DATA *Cpu);
 __declspec(noreturn) VOID PersistFatal(struct _PER_CPU_DATA *Cpu, ULONG64 Reason);
