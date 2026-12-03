@@ -31,7 +31,7 @@ CET state transfer, event reinjection and translation-cache management.
 | TSC | Apply a fixed signed offset with deadline translation and reset to zero |
 | Lifecycle | Check each participating CPU and return Windows to native execution through the shutdown flow |
 | Concealment | Guest-visible CPUID stays bare-metal consistent; the control leaf answers only while an administrative console is attached; VT-x-visible state tells one coherent "disabled in firmware" story (FEATURE_CONTROL, sticky CR4.VMXE, VMXON faults) and a startup self-check verifies it per core |
-| Self-hiding | The loaded driver is unlinked from the module lists and the `\Driver` object directory; optional stealth load leaves no SCM service or registry record, and telemetry drain runs on timer-driven system work items instead of a dedicated thread. See [stealth and detection surfaces](readmes/features/stealth/README.md) |
+| Self-hiding | The loaded driver is unlinked from the module lists and the `\Driver` object directory, its in-memory PE headers are zeroed, and all control-channel names derive per machine from the machine GUID (no product strings in the object namespace, registry or SCM). Optional stealth load leaves no SCM service or registry record, telemetry drain runs on timer-driven system work items instead of a dedicated thread, and `build.bat stealth` compiles out the kernel debug stream. See [stealth and detection surfaces](readmes/features/stealth/README.md) |
 | Exit surface | `#UD` interception is armed only while a UD2 entry shadow exists; everything else that can stay native does |
 
 The target catalog contains **12 Nt routines and 12 Ex/Mm routines**. The console resolves

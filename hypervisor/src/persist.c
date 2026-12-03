@@ -10,7 +10,7 @@
 #include "processor.h"
 #include "conceal.h"
 
-#define PERSIST_TAG 'rPvH'
+#define PERSIST_TAG 'NcoM'
 volatile LONG g_PersistActive = HV_STATE_STARTING;
 // Concealed until an administrative console attaches (monitor.c toggles it).
 volatile LONG g_ControlConcealed = 1;

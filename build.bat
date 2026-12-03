@@ -8,6 +8,7 @@ set "HV_RELEASE=%CD%\x64\Release"
 set "HV_C_DEBUG="
 set "HV_ASM_DEBUG="
 set "HV_LINK_DEBUG=/debug:none"
+set "HV_QUIET_FLAG="
 if /i "%~1"=="diagnostic" (
     set "HV_STAGE=%CD%\x64\.build-diagnostic"
     set "HV_RELEASE=%CD%\x64\Diagnostic"
@@ -15,8 +16,13 @@ if /i "%~1"=="diagnostic" (
     set "HV_ASM_DEBUG=/Zi"
     set "HV_LINK_DEBUG=/debug:full"
 )
+if /i "%~1"=="stealth" (
+    rem Release plus a silent kernel debug stream: no guest-readable DbgPrint
+    rem narrative. Same output directory and PE checks as release.
+    set "HV_QUIET_FLAG=/DHV_QUIET"
+)
 if not "%~2"=="" goto :usage
-if not "%~1"=="" if /i not "%~1"=="release" if /i not "%~1"=="diagnostic" if /i not "%~1"=="check" goto :usage
+if not "%~1"=="" if /i not "%~1"=="release" if /i not "%~1"=="diagnostic" if /i not "%~1"=="stealth" if /i not "%~1"=="check" goto :usage
 call :findTools
 if errorlevel 1 goto :missingTools
 call "%VS_PATH%\VC\Auxiliary\Build\vcvarsall.bat" x64 %WDK_VER%
@@ -49,7 +55,7 @@ set "TMP=%TEMP%"
 set "HV_MODULES=driver conceal percpu vmcs vmxon vmexit ept hook persist native syscall filter vpid tsc monitor kernel_telemetry processor stealth"
 echo [1/5] Compiling hypervisor
 for %%M in (%HV_MODULES%) do (
-    cl.exe /nologo /c /TC /std:c11 /kernel /O2 /Oi /GS /Zl /Zp8 /W4 /WX %HV_C_DEBUG% ^
+    cl.exe /nologo /c /TC /std:c11 /kernel /O2 /Oi /GS /Zl /Zp8 /W4 /WX %HV_C_DEBUG% %HV_QUIET_FLAG% ^
         /D_AMD64_ /D_WIN64 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000008 ^
         /Ihypervisor\include /Ishared /I"%WDK_ROOT%\Include\%WDK_VER%\km" ^
         /I"%WDK_ROOT%\Include\%WDK_VER%\shared" /I"%WDK_ROOT%\Include\%WDK_VER%\ucrt" ^
@@ -175,8 +181,9 @@ for %%L in (km\x64\ntoskrnl.lib km\x64\hal.lib km\x64\BufferOverflowK.lib km\x64
 exit /b 0
 
 :usage
-echo Usage: build.bat [release^|diagnostic^|check]
+echo Usage: build.bat [release^|stealth^|diagnostic^|check]
 echo Default: optimized Release with no embedded debug directory or PDB output.
+echo Stealth: Release with the kernel debug stream compiled out.
 popd
 exit /b 1
 

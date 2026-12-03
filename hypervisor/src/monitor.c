@@ -10,6 +10,7 @@
 #include "telemetry_match.h"
 #include "telemetry_fields.h"
 #include "telemetry_policy.h"
+#include "stealth_names.h"
 static const PCSTR g_LogFieldLabels[HV_MONITOR_TARGETS][12] = HV_DETAIL_LABELS;
 static EX_PUSH_LOCK g_LogFilterLock;
 static HV_LOG_FILTER g_LogFilters[HV_MONITOR_TARGETS];
@@ -345,13 +346,64 @@ static NTSTATUS MonitorDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     return status;
 }
 
+// Derives the control-channel names from the machine GUID so the object
+// namespace carries no product-identifying string (see stealth_names.h).
+// Either buffer may be NULL. Runs at PASSIVE_LEVEL.
+static NTSTATUS MonitorDeriveName(PWCHAR DeviceBuffer, PWCHAR LinkBuffer)
+{
+    static const WCHAR devicePrefix[] = L"\\Device\\";
+    static const WCHAR linkPrefix[] = L"\\DosDevices\\";
+    UNICODE_STRING keyPath =
+        RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Cryptography");
+    UNICODE_STRING valueName = RTL_CONSTANT_STRING(L"MachineGuid");
+    OBJECT_ATTRIBUTES attributes;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 128];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    WCHAR guid[80];
+    HANDLE key = NULL;
+    ULONG length = 0, chars;
+    NTSTATUS status;
+
+    InitializeObjectAttributes(&attributes, &keyPath,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenKey(&key, KEY_QUERY_VALUE, &attributes);
+    if (!NT_SUCCESS(status)) { return status; }
+    status = ZwQueryValueKey(key, &valueName, KeyValuePartialInformation,
+        buffer, sizeof(buffer), &length);
+    ZwClose(key);
+    if (!NT_SUCCESS(status)) { return status; }
+    if (info->Type != REG_SZ || info->DataLength < 2 * sizeof(WCHAR) ||
+        info->DataLength > 128) {
+        return STATUS_UNEXPECTED_IO_ERROR;
+    }
+    chars = info->DataLength / sizeof(WCHAR);
+    RtlCopyMemory(guid, info->Data, info->DataLength);
+    guid[chars] = 0; // hash stops at the first terminator either way
+    if (DeviceBuffer != NULL) {
+        RtlCopyMemory(DeviceBuffer, devicePrefix, sizeof(devicePrefix) - sizeof(WCHAR));
+        HvStealthNameFromGuid(guid, DeviceBuffer + 8);
+    }
+    if (LinkBuffer != NULL) {
+        RtlCopyMemory(LinkBuffer, linkPrefix, sizeof(linkPrefix) - sizeof(WCHAR));
+        HvStealthNameFromGuid(guid, LinkBuffer + 11);
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS MonitorInitialize(PDRIVER_OBJECT DriverObject)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\VelumControl");
-    UNICODE_STRING link = RTL_CONSTANT_STRING(L"\\DosDevices\\VelumControl");
-    UNICODE_STRING sddl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    // The device and link names derive from the machine GUID (stealth_names.h):
+    // no product-identifying string exists in the object namespace, and the
+    // console recomputes the same name from the same source.
+    WCHAR deviceBuffer[8 + HV_STEALTH_NAME_CHARS + 1];   // \Device\<hex>
+    WCHAR linkBuffer[12 + HV_STEALTH_NAME_CHARS + 1];    // \DosDevices\<hex>
+    UNICODE_STRING name, link, sddl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     NTSTATUS status;
     KeInitializeSpinLock(&g_MonitorLock);
+    status = MonitorDeriveName(deviceBuffer, linkBuffer);
+    if (!NT_SUCCESS(status)) { return status; }
+    RtlInitUnicodeString(&name, deviceBuffer);
+    RtlInitUnicodeString(&link, linkBuffer);
     status = IoCreateDeviceSecure(DriverObject, 0, &name, FILE_DEVICE_UNKNOWN,
         FILE_DEVICE_SECURE_OPEN, TRUE, &sddl, &g_MonitorClass, &g_MonitorDevice);
     if (!NT_SUCCESS(status)) { return status; }
@@ -368,10 +420,14 @@ NTSTATUS MonitorInitialize(PDRIVER_OBJECT DriverObject)
 
 VOID MonitorDestroy(VOID)
 {
-    UNICODE_STRING link = RTL_CONSTANT_STRING(L"\\DosDevices\\VelumControl");
+    WCHAR linkBuffer[12 + HV_STEALTH_NAME_CHARS + 1];
+    UNICODE_STRING link;
     if (g_MonitorDevice == NULL) { return; }
     InterlockedExchange(&g_MonitorReady, 0);
-    IoDeleteSymbolicLink(&link);
+    if (NT_SUCCESS(MonitorDeriveName(NULL, linkBuffer))) {
+        RtlInitUnicodeString(&link, linkBuffer);
+        IoDeleteSymbolicLink(&link);
+    }
     IoDeleteDevice(g_MonitorDevice);
     g_MonitorDevice = NULL;
 }

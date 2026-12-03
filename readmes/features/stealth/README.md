@@ -13,13 +13,15 @@ implementation of this design can remove.
 | Artifact | State | Mechanism |
 | --- | --- | --- |
 | Loaded-module lists (`SystemModuleInformation`, `EnumDeviceDrivers`, `driverquery`) | Hidden | `stealth.c` unlinks the loader entry from the InLoadOrder/InMemoryOrder/InInitializationOrder lists and scrubs the image path and base name |
-| `\Driver\Velum` object directory entry | Hidden | Detached from the `\Driver` hash buckets; republished only when shutdown completes so the unload handshake can resolve it by name |
-| SCM service record and `HKLM\SYSTEM\CCS\Services\Velum` | Absent (stealth load) | `velum-console.exe load` creates the key only for the `NtLoadDriver` call, then deletes it; SCM never registers the driver |
+| `\Driver\<name>` object directory entry | Hidden | Detached from the `\Driver` hash buckets; republished only when shutdown completes so the unload handshake can resolve it by name |
+| Control device and DOS link names | De-branded | Derived per machine from the machine GUID (`shared/stealth_names.h`): the object namespace contains 16 hex chars, no product string, and the console recomputes the same name with no persisted state |
+| SCM service record and services registry key | Absent (stealth load) | `velum-console.exe load` creates a machine-derived key only for the `NtLoadDriver` call, then deletes it; SCM never registers the driver |
 | Dedicated drain thread | Absent | Telemetry drain runs as a periodic timer → DPC → system work item; no thread with a driver-text start address exists |
+| In-memory PE headers | Scrubbed | The first page of the loaded image is zeroed after startup, so pool/memory scans cannot key on the MZ/PE signature at the image base |
+| Kernel debug stream | Silent (stealth build) | `build.bat stealth` compiles out every `DbgPrint` string; the release binary otherwise narrates startup/shutdown to anyone with debug privileges |
+| Pool tags | Neutralized | All allocations use an unbranded tag family (`Nco*`) with no product-derived pattern |
 | `MmUnloadedDrivers` name after unload | Scrubbed | The loader entry's name buffers are zeroed before unload, so the unloaded-driver record carries no name |
-| `\Device\VelumControl` + `\??\VelumControl` | **Visible** | The console needs a stable name to attach. Any object-directory walk (WinObj, `NtQueryDirectoryObject`) can find it. Residual by design |
 | Driver binary on disk | **Visible** | Operational concern: load from a path you are comfortable explaining, or delete the file after `load` succeeds (the image is already mapped) |
-| Pool allocations | **Visible to pool scans** | Nonpaged allocations use fixed tags (for example `rPvH`). A scanner diffing pool tags against a baseline can attribute them. Residual |
 
 ### Stealth load and removal
 
@@ -60,13 +62,29 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
 
 ## Residual surfaces no configuration removes
 
+- **Image-load telemetry.** The OS itself reports the driver load before any
+  Velum code runs: ETW image-load providers and Sysmon Event ID 6 record the
+  image path at load time, and CI keeps signature-validation caches (for
+  example the PiDDB cache and the kernel hash bucket list) whose cleanup
+  requires build-specific pattern scans this project does not ship. Hiding
+  starts after load; the load event itself is not retroactively erasable.
+- **Unbacked executable memory.** With the module entry unlinked, the driver's
+  pages are executable kernel memory not backed by any listed module. Scanners
+  that walk page tables or pool for unbacked executable regions can attribute
+  the region (its PE headers are scrubbed, so content-based attribution is
+  gone; extent-based attribution is not).
+- **VMCS/EPT structures in physical RAM.** The VMCS regions carry the hardware
+  revision ID and the EPT hierarchy is ordinary nonpaged memory; a scanner
+  mapping physical pages can recognize them. No guest-visible API exposes
+  them, but physical-memory forensics can.
 - **CPUID exit cost.** CPUID has no "do not exit" control, so every guest
   CPUID pays the VM-exit round trip (hundreds to thousands of cycles versus
   tens native). A detector that times CPUID in a tight loop — the standard
   hypervisor timing test — can measure this. The driver logs the measured
-  overhead at startup; it is irreducible for any design that must intercept
-  CPUID, and compensating the TSC around exits would desynchronize the TSC
-  from the interrupt clock, which is itself a detection signal.
+  overhead at startup (non-quiet builds); it is irreducible for any design
+  that must intercept CPUID, and compensating the TSC around exits would
+  desynchronize the TSC from the interrupt clock, which is itself a detection
+  signal.
 - **FEATURE_CONTROL read cost.** The locked-off firmware story requires
   intercepting that MSR read, so a detector that *times* `RDMSR(0x3A)` sees
   exit latency. The alternative story (VT-x enabled-but-idle) trades this for
@@ -88,8 +106,10 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
 ## Verification
 
 After any change to concealment, stealth or lifecycle code: build clean
-(`/W4 /WX`), load in the disposable VM, confirm `status` passes on every core,
-run a module/object enumeration before and after load (the driver must appear
-in neither), exercise hooks and a policy, then `remove` and confirm the
-service/device/module state is gone. Capture startup and shutdown logs with
-the [diagnostics guide](../diagnostics/README.md).
+(`/W4 /WX`) in both `release` and `stealth` flavors, load in the disposable
+VM, confirm `status` passes on every core, run a module/object enumeration
+before and after load (the driver and its device must appear in neither, and
+the stealth binary must produce no debug-stream output), exercise hooks and a
+policy, then `remove` and confirm the service/device/module state is gone.
+Capture startup and shutdown logs with the
+[diagnostics guide](../diagnostics/README.md) using a non-quiet build.

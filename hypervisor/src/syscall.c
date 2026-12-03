@@ -15,7 +15,7 @@ C_ASSERT(SYSCALL_TARGET_COUNT == HV_MONITOR_TARGETS);
 C_ASSERT(SyscallTargetNtDuplicateObject == HV_TARGET_DUPLICATE_OBJECT);
 C_ASSERT(SyscallTargetMmCopyVirtualMemory == HV_TARGET_COPY_VIRTUAL_MEMORY);
 
-#define SYSCALL_TAG 'llcS'
+#define SYSCALL_TAG 'NcoY'
 
 // Wide routine names for MmGetSystemRoutineAddress (order matches the enum).
 static const PCWSTR g_SyscallNames[SYSCALL_TARGET_COUNT] = {

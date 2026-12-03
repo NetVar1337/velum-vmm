@@ -10,8 +10,21 @@ __kernel_entry NTSYSCALLAPI NTSTATUS NTAPI NtLoadDriver(
 __kernel_entry NTSYSCALLAPI NTSTATUS NTAPI NtUnloadDriver(
     _In_ PUNICODE_STRING DriverServiceName);
 
-#define VELUM_SERVICE_KEY L"SYSTEM\\CurrentControlSet\\Services\\Velum"
-#define VELUM_SERVICE_NT  L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Velum"
+// The transient service key name derives from the machine GUID
+// (shared/stealth_names.h): no "Velum" string appears in the registry, the
+// object namespace (\Driver\<hex>) or the SCM database, and any later console
+// process recomputes the same name for unload.
+int AppStealthName(WCHAR *Out)
+{
+    WCHAR guid[64];
+    DWORD size = sizeof(guid);
+    LSTATUS error = RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid",
+        RRF_RT_REG_SZ, NULL, guid, &size);
+    if (error != ERROR_SUCCESS) { AppError("Read machine GUID", error); return 0; }
+    HvStealthNameFromGuid((const unsigned short *)guid, (unsigned short *)Out);
+    return 1;
+}
 
 static int EnableLoadDriverPrivilege(void)
 {
@@ -38,9 +51,14 @@ static int EnableLoadDriverPrivilege(void)
     return 1;
 }
 
-static int CreateServiceKey(const WCHAR *ImagePath, HKEY *Key)
+static int CreateServiceKey(const WCHAR *Name, const WCHAR *ImagePath, HKEY *Key)
 {
-    LSTATUS error = RegCreateKeyExW(HKEY_LOCAL_MACHINE, VELUM_SERVICE_KEY, 0,
+    WCHAR keyPath[128];
+    LSTATUS error;
+    if (swprintf_s(keyPath, 128, L"SYSTEM\\CurrentControlSet\\Services\\%s", Name) < 0) {
+        puts("[ERROR] Service name is too long."); return 0;
+    }
+    error = RegCreateKeyExW(HKEY_LOCAL_MACHINE, keyPath, 0,
         NULL, REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE | DELETE, NULL, Key, NULL);
     if (error != ERROR_SUCCESS) { AppError("Create service key", error); return 0; }
     if (ImagePath != NULL) {
@@ -54,9 +72,14 @@ static int CreateServiceKey(const WCHAR *ImagePath, HKEY *Key)
     return 1;
 }
 
-static void DeleteServiceKey(void)
+static void DeleteServiceKey(const WCHAR *Name)
 {
-    LSTATUS error = RegDeleteTreeW(HKEY_LOCAL_MACHINE, VELUM_SERVICE_KEY);
+    WCHAR keyPath[128];
+    LSTATUS error;
+    if (swprintf_s(keyPath, 128, L"SYSTEM\\CurrentControlSet\\Services\\%s", Name) < 0) {
+        return;
+    }
+    error = RegDeleteTreeW(HKEY_LOCAL_MACHINE, keyPath);
     if (error != ERROR_SUCCESS && error != ERROR_FILE_NOT_FOUND) {
         AppError("Delete service key", error);
     }
@@ -69,6 +92,8 @@ int AppLoadStealth(const char *DriverPath)
 {
     char fullPathA[MAX_PATH];
     WCHAR fullPath[MAX_PATH], imagePath[MAX_PATH + 8];
+    WCHAR name[HV_STEALTH_NAME_CHARS + 1];
+    WCHAR servicePath[96];
     HKEY key = NULL;
     UNICODE_STRING serviceName;
     NTSTATUS status;
@@ -91,11 +116,16 @@ int AppLoadStealth(const char *DriverPath)
     if (AppServiceRunning() != 0) {
         puts("[ERROR] An SCM-registered Velum service exists; remove it first."); return 1;
     }
+    if (!AppStealthName(name)) { return 1; }
+    if (swprintf_s(servicePath, 96,
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%s", name) < 0) {
+        puts("[ERROR] Service name is too long."); return 1;
+    }
     if (!EnableLoadDriverPrivilege()) { return 1; }
-    if (!CreateServiceKey(imagePath, &key)) { return 1; }
-    RtlInitUnicodeString(&serviceName, VELUM_SERVICE_NT);
+    if (!CreateServiceKey(name, imagePath, &key)) { return 1; }
+    RtlInitUnicodeString(&serviceName, servicePath);
     status = NtLoadDriver(&serviceName);
-    DeleteServiceKey();
+    DeleteServiceKey(name);
     RegCloseKey(key);
     if (status == (NTSTATUS)0xC000010E) { // STATUS_IMAGE_ALREADY_LOADED
         puts("[ERROR] velum.sys is already loaded; use remove first."); return 1;
@@ -115,19 +145,26 @@ int AppLoadStealth(const char *DriverPath)
 // stopped, so retry while that handshake completes.
 static int AppUnloadStealth(void)
 {
+    WCHAR name[HV_STEALTH_NAME_CHARS + 1];
+    WCHAR servicePath[96];
     HKEY key = NULL;
     UNICODE_STRING serviceName;
     NTSTATUS status = 0;
     ULONGLONG deadline = GetTickCount64() + 15000;
 
+    if (!AppStealthName(name)) { return 1; }
+    if (swprintf_s(servicePath, 96,
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%s", name) < 0) {
+        puts("[ERROR] Service name is too long."); return 1;
+    }
     if (!EnableLoadDriverPrivilege()) { return 1; }
-    if (!CreateServiceKey(NULL, &key)) { return 1; }
-    RtlInitUnicodeString(&serviceName, VELUM_SERVICE_NT);
+    if (!CreateServiceKey(name, NULL, &key)) { return 1; }
+    RtlInitUnicodeString(&serviceName, servicePath);
     for (;;) {
         status = NtUnloadDriver(&serviceName);
         if (status >= 0) { break; }
         if (status == (NTSTATUS)0xC0000034) { // STATUS_OBJECT_NAME_NOT_FOUND
-            DeleteServiceKey();
+            DeleteServiceKey(name);
             RegCloseKey(key);
             puts("[OK] Velum is already removed.");
             return 0;
@@ -135,13 +172,13 @@ static int AppUnloadStealth(void)
         if (status != (NTSTATUS)0xC0000010 || // STATUS_INVALID_DEVICE_REQUEST
             GetTickCount64() >= deadline) {
             fprintf(stderr, "[ERROR] NtUnloadDriver failed (0x%08lX).\n", (ULONG)status);
-            DeleteServiceKey();
+            DeleteServiceKey(name);
             RegCloseKey(key);
             return 1;
         }
         Sleep(100);
     }
-    DeleteServiceKey();
+    DeleteServiceKey(name);
     RegCloseKey(key);
     puts("[OK] Velum unloaded; no service record remains.");
     return 0;

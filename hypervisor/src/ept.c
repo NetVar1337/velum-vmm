@@ -8,7 +8,7 @@
 #include "vmcs.h"
 #include "ept.h"
 
-#define EPT_POOL_TAG 'TPeH'
+#define EPT_POOL_TAG 'NcoE'
 
 static PPHYSICAL_MEMORY_RANGE g_EptRam;
 static ULONG g_EptRamCount;
@@ -639,6 +639,7 @@ VOID EptLogSplitResult(PPER_CPU_DATA Cpu, ULONG64 Gpa, NTSTATUS Result)
     PCSTR state = "none";
     ULONG instruction = 0;
     KIRQL irql;
+    UNREFERENCED_PARAMETER(Result);  // used only in diagnostics (HV_QUIET builds)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Cpu == NULL || Cpu->Ept == NULL) { return; }
     if (!EptTryLock(Cpu, &irql)) { return; }
     split = EptFindSplit(Cpu->Ept, Gpa);
@@ -672,6 +673,7 @@ ULONG64 EptInitializePerCore(PPER_CPU_DATA Cpu)
 static NTSTATUS EptInstructionStatus(ULONG Result, PCSTR Operation)
 {
     ULONG error;
+    UNREFERENCED_PARAMETER(Operation);  // used only in diagnostics (HV_QUIET builds)
     if (Result == 0) { return STATUS_SUCCESS; }
     if (Result == 1 && VmcsQueryInstructionError(&error) == 0) {
         HV_ERROR("EPT: %s VMfailValid; VM_INSTRUCTION_ERROR=%lu\n", Operation, error);

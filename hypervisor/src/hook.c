@@ -9,7 +9,7 @@
 #include "persist.h"
 #include "syscall.h"
 
-#define HOOK_CONTEXT_TAG 'KkOH'
+#define HOOK_CONTEXT_TAG 'NcoH'
 
 // Execute-only EPT translations: IA32_VMX_EPT_VPID_CAP bit 0 (SDM Vol. 3D A.10).
 #define EPT_CAP_EXECUTE_ONLY (1ull << 0)
@@ -210,6 +210,8 @@ static ULONG HookReplayInstructionLength(const UCHAR *Code, ULONG Available)
 // Diagnostic hex dump (PASSIVE_LEVEL only). Dumps exactly 16 bytes.
 static VOID HookDumpBytes(PCSTR Label, const UCHAR *Bytes)
 {
+    UNREFERENCED_PARAMETER(Label);  // used only in diagnostics (HV_QUIET builds)
+    UNREFERENCED_PARAMETER(Bytes);
     HV_INFO("HOOK: %s: %02X %02X %02X %02X %02X %02X %02X %02X "
             "%02X %02X %02X %02X %02X %02X %02X %02X\n",
         Label,
@@ -668,6 +670,8 @@ static VOID HookRemoveLockedIndexed(ULONG64 TargetVirtualAddress, ULONG Index)
 static VOID HookDrainEvent(ULONG64 Tag, ULONG64 Value, ULONG64 CpuIndex, PVOID Context)
 {
     UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(CpuIndex);  // used only in diagnostics (HV_QUIET builds)
+    UNREFERENCED_PARAMETER(Value);
     switch (Tag) {
     case HOOK_EVENT_FIRED:
     case HOOK_EVENT_NOT_FIRED:

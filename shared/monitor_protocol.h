@@ -22,7 +22,8 @@ static __inline int HvTargetHasPolicy(ULONG Target)
 #define HV_MONITOR_PATH_CHARS 512u
 #define HV_MONITOR_BATCH 64u
 #define HV_PROTECTED_MAX 256u
-#define HV_MONITOR_DEVICE L"\\\\.\\VelumControl"
+// The control device and DOS link names are derived per machine at runtime;
+// see stealth_names.h. No fixed object name exists.
 #define IOCTL_HV_MONITOR_GET CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_HV_MONITOR_SET CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define IOCTL_HV_MONITOR_READ CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)

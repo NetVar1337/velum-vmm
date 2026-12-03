@@ -11,6 +11,7 @@
 #include "control.h"
 #include "monitor_protocol.h"
 #include "processor_config.h"
+#include "stealth_names.h"
 
 extern const char *const g_TargetNames[HV_MONITOR_TARGETS];
 extern volatile LONG g_Interrupted;
@@ -22,6 +23,9 @@ int AppShutdown(void);
 int AppRemoveService(void);
 int AppServiceRunning(void);
 int AppLoadStealth(const char *DriverPath);
+// Recomputes the machine-derived control-channel/service name (16 hex chars
+// plus terminator) shared with the driver; see shared/stealth_names.h.
+int AppStealthName(WCHAR *Out);
 void AppMonitorMenu(void);
 int AppMonitorOpen(int Report);
 void AppMonitorClose(void);

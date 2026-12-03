@@ -221,6 +221,7 @@ VOID KernelTelemetryPublish(HV_MONITOR_EVENT *Event)
     if (sizeField >= 0 && (Event->FieldMask & (1u << sizeField))) {
         ULONG64 bytes = Event->Fields[sizeField];
         HV_INFO("KERNEL_SIZE: %I64u bytes (%I64u KiB + %I64u bytes)\n", bytes, bytes / 1024, bytes % 1024);
+        UNREFERENCED_PARAMETER(bytes);  // used only in diagnostics (HV_QUIET builds)
     }
     if (Event->Status) {
         HV_INFO("KERNEL_CAPTURE: status=0x%08lX valid_arguments=0x%lX (not a return status)\n",

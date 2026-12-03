@@ -34,8 +34,15 @@ _Static_assert(offsetof(HV_MONITOR_EVENT, Raw) == 1328, "monitor ABI offset");
 static int OpenMonitor(int Report)
 {
     DWORD bytes;
+    WCHAR name[HV_STEALTH_NAME_CHARS + 1];
+    WCHAR devicePath[8 + HV_STEALTH_NAME_CHARS + 1]; // \\.\<hex>
     if (g_Device != INVALID_HANDLE_VALUE) { return 1; }
-    g_Device = CreateFileW(HV_MONITOR_DEVICE, GENERIC_READ | GENERIC_WRITE, 0,
+    if (!AppStealthName(name)) { return 0; }
+    if (swprintf_s(devicePath, 8 + HV_STEALTH_NAME_CHARS + 1,
+        L"\\\\.\\%s", name) < 0) {
+        puts("[ERROR] Control device name is too long."); return 0;
+    }
+    g_Device = CreateFileW(devicePath, GENERIC_READ | GENERIC_WRITE, 0,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_Device == INVALID_HANDLE_VALUE) {
         if (Report) {

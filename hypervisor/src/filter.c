@@ -26,7 +26,7 @@ C_ASSERT(FILTER_DENIED_STATUS == 0xC0000022u);
 #define FILTER_LOG_COUNT 256u
 #define FILTER_CLOSED 0x40000000L
 static volatile LONG g_FilterReferences = FILTER_CLOSED;
-#define FILTER_POLICY_TAG 'loPF'
+#define FILTER_POLICY_TAG 'NcoF'
 typedef struct _FILTER_POLICY {
     ULONG Count;
     USHORT VolumeChars[26];

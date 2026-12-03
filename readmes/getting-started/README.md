@@ -99,7 +99,10 @@ build.bat
 
 `check` prints the selected toolchain without compiling. No argument, or `release`,
 builds optimized Release binaries with `/W4 /WX`, `/debug:none`, no compiler debug
-switches and no generated PDB. Both PE debug directories and COFF symbol fields
+switches and no generated PDB. `stealth` builds the same Release binaries with the
+kernel debug stream compiled out (no guest-readable `DbgPrint` narrative); use a
+non-quiet build when you need the startup logs from the diagnostics guide. Both PE
+debug directories and COFF symbol fields
 are checked before output is copied to `x64\Release`.
 Runtime logging remains available; symbol-free does not mean silent operation.
 The build does not sign or load the driver, and needs no Python or PowerShell.

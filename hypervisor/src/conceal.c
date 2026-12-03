@@ -228,6 +228,8 @@ static BOOLEAN ConcealCompareCore(ULONG Index)
 static BOOLEAN ConcealRmwMsr(ULONG Index, ULONG Msr, PCSTR Name)
 {
     ULONG64 original, identical, probed, restored;
+    UNREFERENCED_PARAMETER(Index);  // used only in diagnostics (HV_QUIET builds)
+    UNREFERENCED_PARAMETER(Name);
 
     original = __readmsr(Msr);
     _disable();
@@ -357,6 +359,7 @@ static BOOLEAN ConcealCheckCr4Vmxe(ULONG Index)
 {
     ULONG64 original = __readcr4();
     ULONG64 sticky, restored;
+    UNREFERENCED_PARAMETER(Index);  // used only in diagnostics (HV_QUIET builds)
 
     __writecr4(original | CR4_VMXE);
     sticky = __readcr4();
@@ -398,11 +401,13 @@ NTSTATUS ConcealSelfCheckAll(VOID)
         if (i == 0) {
             // Telemetry only: CPUID cost as guest minus native is the exit
             // round trip, which no control bit can remove. Logged, never a
-            // failure condition.
+            // failure condition. Compiled out entirely in HV_QUIET builds.
+#if !defined(HV_QUIET)
             ULONG64 guestCost = ConcealTimeCpuidLoop();
             HV_INFO("CONCEAL: CPUID cost %I64u cycles native, %I64u as guest: irreducible exit overhead ~%I64u cycles\n",
                 g_CpuidNativeCost, guestCost,
                 guestCost > g_CpuidNativeCost ? guestCost - g_CpuidNativeCost : 0);
+#endif
         }
         KeRevertToUserGroupAffinityThread(&previous);
         if (ok) {

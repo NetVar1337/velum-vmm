@@ -150,6 +150,8 @@ static NTSTATUS VmcsWriteField(PPER_CPU_DATA Cpu, ULONG Index, ULONG64 Field,
 {
     ULONG result = VmxWrite(Field, Value);
     ULONG error = 0;
+    UNREFERENCED_PARAMETER(Index);  // used only in diagnostics (HV_QUIET builds)
+    UNREFERENCED_PARAMETER(Name);
     if (result == 0) {
         return STATUS_SUCCESS;
     }
