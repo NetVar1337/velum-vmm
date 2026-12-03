@@ -144,17 +144,20 @@ int main(int argc, char **argv)
     (void)setvbuf(stdout, g_OutputBuffer, _IOFBF, sizeof(g_OutputBuffer));
     SetConsoleTitleW(L"Velum | Control Console");
     SetConsoleCtrlHandler(ConsoleControl, TRUE);
-    if (argc == 2) {
-        if (strcmp(argv[1], "status") == 0) { return AppVerify(); }
-        if (strcmp(argv[1], "stop") == 0) { return AppShutdown(); }
-        if (strcmp(argv[1], "remove") == 0) {
+    if (argc >= 2) {
+        if (strcmp(argv[1], "status") == 0 && argc == 2) { return AppVerify(); }
+        if (strcmp(argv[1], "stop") == 0 && argc == 2) { return AppShutdown(); }
+        if (strcmp(argv[1], "remove") == 0 && argc == 2) {
             result = AppShutdown();
             return result ? result : AppRemoveService();
         }
-        if (strcmp(argv[1], "logs") == 0) { AppMonitorMenu(); AppMonitorClose(); return 0; }
+        if (strcmp(argv[1], "logs") == 0 && argc == 2) { AppMonitorMenu(); AppMonitorClose(); return 0; }
+        if (strcmp(argv[1], "load") == 0 && argc <= 3) {
+            return AppLoadStealth(argc == 3 ? argv[2] : NULL);
+        }
     }
     if (argc != 1) {
-        puts("Usage: velum-console.exe [status | stop | remove | logs]");
+        puts("Usage: velum-console.exe [status | stop | remove | logs | load [driver-path]]");
         return 2;
     }
     for (;;) {

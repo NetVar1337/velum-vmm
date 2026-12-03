@@ -88,13 +88,15 @@ int AppShutdown(void)
     unsigned active;
     int requested = 0;
     // The CPUID control channel is concealed while no console is attached.
-    // A stopped or missing driver means the hypervisor cannot be running;
-    // otherwise attach first so the CPUID requests below are answered.
+    // A stealth-loaded driver has no SCM service, so the control device is
+    // the authority on whether the hypervisor is present; a stopped or missing
+    // driver means the hypervisor cannot be running.
     if (AppServiceRunning() == 0) {
-        puts("[OK] No matching hypervisor found on any processor.");
-        return 0;
-    }
-    if (!AppMonitorOpen(0)) {
+        if (!AppMonitorOpen(0)) {
+            puts("[OK] No matching hypervisor found on any processor.");
+            return 0;
+        }
+    } else if (!AppMonitorOpen(0)) {
         puts("[ERROR] Control device unavailable; the CPUID shutdown was not attempted.");
         return 1;
     }

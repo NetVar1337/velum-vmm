@@ -1,5 +1,5 @@
 // hypervisor/src/driver.c
-#include <ntifs.h> // ZwWaitForSingleObject for joining a worker by handle.
+#include <ntifs.h> // KeStackAttachProcess for pinning the root CR3 to System.
 #include "common.h"
 #include "vmcs.h"
 #include "hook.h"
@@ -8,6 +8,7 @@
 #include "monitor.h"
 #include "filter.h"
 #include "conceal.h"
+#include "stealth.h"
 
 PPER_CPU_DATA g_PerCpuData[MAXIMUM_PROCESSORS] = { 0 };
 ULONG g_CpuCount = 0;
@@ -24,39 +25,76 @@ static NTSTATUS VmcsLaunchTestAll(ULONG64 GuestRip);
 NTSTATUS HookRunSelfTest(VOID);
 static NTSTATUS HookCpuidSelfTest(VOID);
 
-// Deferred-event drain worker (PASSIVE). Wakes every ~10 ms and drains
-// the per-core hook rings; the VM-exit handler itself never logs or blocks.
-static KEVENT g_HookDrainStopEvent;
-static volatile LONG g_HookDrainStop = 0;
-static PKTHREAD g_HookDrainThread = NULL;
+// Deferred-event drain. A periodic timer queues a system work item at
+// DISPATCH_LEVEL; the work item runs the drains at PASSIVE_LEVEL. No dedicated
+// system thread exists, so no thread with a driver-text start address is ever
+// visible to thread scans; the work runs on ntoskrnl's worker threads.
+static KTIMER g_DrainTimer;
+static KDPC g_DrainDpc;
+static WORK_QUEUE_ITEM g_DrainWorkItem;
+static KEVENT g_DrainIdleEvent;
+static volatile LONG g_DrainStop = 0;
+static volatile LONG g_DrainWorkQueued = 0;
+static BOOLEAN g_DrainStarted = FALSE;
 
-static VOID HookDrainWorker(PVOID Context)
+static VOID DrainWorkRoutine(PVOID Context)
 {
-    LARGE_INTEGER timeout;
     UNREFERENCED_PARAMETER(Context);
-    timeout.QuadPart = -(LONGLONG)(10 * 1000 * 10);   // relative 10 ms; scheduler resolution applies
-    for (;;) {
-        NTSTATUS wait = KeWaitForSingleObject(&g_HookDrainStopEvent, Executive,
-            KernelMode, FALSE, &timeout);
-        if (g_HookDrainStop != 0 || wait == STATUS_SUCCESS) { break; }
+    if (g_DrainStop == 0) {
         HookDrainAllCores();
         PersistPoll();
         SyscallDrainAllCores();
         if (g_PersistActive == HV_STATE_STOPPED) {
+            // NtUnloadDriver and SCM stop resolve \Driver\Velum by name; the
+            // hidden entry must be visible again before unload is armed.
+            StealthRepublishDriver();
             g_DriverObject->DriverUnload = DriverUnload;
         }
     }
-    PsTerminateSystemThread(STATUS_SUCCESS);
+    // Signal before publishing the idle state: after the queued flag reads
+    // zero the routine touches no driver memory, so stop may proceed to
+    // unload without waiting for the return to the worker wrapper.
+    if (g_DrainStop != 0) { KeSetEvent(&g_DrainIdleEvent, 0, FALSE); }
+    InterlockedExchange(&g_DrainWorkQueued, 0);
 }
 
-static VOID HookDrainWorkerStop(VOID)
+static VOID DrainTimerDpc(PKDPC Dpc, PVOID Context, PVOID SystemArgument1,
+    PVOID SystemArgument2)
 {
-    if (g_HookDrainThread == NULL) { return; }
-    g_HookDrainStop = 1;
-    KeSetEvent(&g_HookDrainStopEvent, 0, FALSE);
-    KeWaitForSingleObject(g_HookDrainThread, Executive, KernelMode, FALSE, NULL);
-    ObDereferenceObject(g_HookDrainThread);
-    g_HookDrainThread = NULL;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    if (g_DrainStop != 0) { return; }
+    if (InterlockedCompareExchange(&g_DrainWorkQueued, 1, 0) == 0) {
+        ExQueueWorkItem(&g_DrainWorkItem, DelayedWorkQueue);
+    }
+}
+
+static VOID DrainWorkerStart(VOID)
+{
+    LARGE_INTEGER due;
+    KeInitializeTimer(&g_DrainTimer);
+    KeInitializeDpc(&g_DrainDpc, DrainTimerDpc, NULL);
+    KeInitializeEvent(&g_DrainIdleEvent, NotificationEvent, FALSE);
+    ExInitializeWorkItem(&g_DrainWorkItem, DrainWorkRoutine, NULL);
+    g_DrainStop = 0;
+    g_DrainWorkQueued = 0;
+    due.QuadPart = -(LONGLONG)(10 * 10000);   // relative 10 ms
+    KeSetTimerEx(&g_DrainTimer, due, 10, &g_DrainDpc);
+    g_DrainStarted = TRUE;
+}
+
+static VOID DrainWorkerStop(VOID)
+{
+    if (!g_DrainStarted) { return; }
+    InterlockedExchange(&g_DrainStop, 1);
+    (VOID)KeCancelTimer(&g_DrainTimer);
+    KeFlushQueuedDpcs();
+    if (InterlockedCompareExchange(&g_DrainWorkQueued, 0, 0) != 0) {
+        KeWaitForSingleObject(&g_DrainIdleEvent, Executive, KernelMode, FALSE, NULL);
+    }
+    g_DrainStarted = FALSE;
 }
 
 static PCSTR VmxFailureText(PPER_CPU_DATA Cpu)
@@ -147,30 +185,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     status = EptInitializeAll();
     if (!NT_SUCCESS(status)) { goto Failed; }
 
-    HV_INFO("START: initializing hook state and drain worker\n");
+    HV_INFO("START: initializing hook state and drain timer\n");
     HookInitialize();
-
-    // Start the deferred-drain worker at PASSIVE_LEVEL.
-    KeInitializeEvent(&g_HookDrainStopEvent, NotificationEvent, FALSE);
-    g_HookDrainStop = 0;
-    {
-        HANDLE threadHandle = NULL;
-        status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL, NULL,
-            NULL, HookDrainWorker, NULL);
-        if (!NT_SUCCESS(status)) { goto Failed; }
-        status = ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL,
-            KernelMode, (PVOID *)&g_HookDrainThread, NULL);
-        if (!NT_SUCCESS(status)) {
-            // The thread exists even if obtaining a referenced object failed.
-            // Join it through the still-open handle before freeing its state.
-            g_HookDrainStop = 1;
-            KeSetEvent(&g_HookDrainStopEvent, 0, FALSE);
-            (VOID)ZwWaitForSingleObject(threadHandle, FALSE, NULL);
-            ZwClose(threadHandle);
-            goto Failed;
-        }
-        ZwClose(threadHandle);
-    }
+    DrainWorkerStart();
 
     HV_INFO("START: checking VM-entry on all cores\n");
     status = VmcsLaunchTestAll(0);
@@ -210,16 +227,21 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     HV_INFO("START: creating control device\n");
     status = MonitorInitialize(DriverObject);
     if (!NT_SUCCESS(status)) { goto Failed; }
+    // Hide only after everything is up: the rollback path above stays fully
+    // enumerable for diagnosis, and nothing after this point can fail.
+    HV_INFO("START: hiding driver image\n");
+    status = StealthHideDriver(DriverObject);
+    if (!NT_SUCCESS(status)) { goto Failed; }
     HV_INFO("START: DriverEntry completed\n");
     return STATUS_SUCCESS;
 
 Failed:
     HV_ERROR("START: initialization failed status=0x%08lX; entering rollback\n", (ULONG)status);
-    // Stop the drain worker before freeing any state it may read, then roll back
+    // Stop the drain before freeing any state it may read, then roll back
     // all successful CPUs before freeing hardware-owned memory. VMXOFF leaves no
     // current VMCS (SDM VMXOFF); its contents are discarded, so preserving them
     // with VMCLEAR before VMXOFF is unnecessary here.
-    HookDrainWorkerStop();
+    DrainWorkerStop();
     MonitorDestroy();
     PersistShutdownAllCores();
     VmxStopAll();
@@ -234,8 +256,8 @@ Failed:
 VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
-    // Stop the drain worker before freeing anything it may read.
-    HookDrainWorkerStop();
+    // Stop the drain before freeing anything it may read.
+    DrainWorkerStop();
     MonitorDestroy();
     // Shut down the persistent VMs (VMCALL shutdown protocol -> VMXOFF per core).
     PersistShutdownAllCores();

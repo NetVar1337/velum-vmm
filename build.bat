@@ -46,7 +46,7 @@ for %%D in ("%HV_STAGE%\Hypervisor" "%HV_STAGE%\Console" "%HV_STAGE%\Temp" "%HV_
 )
 set "TEMP=%HV_STAGE%\Temp"
 set "TMP=%TEMP%"
-set "HV_MODULES=driver conceal percpu vmcs vmxon vmexit ept hook persist native syscall filter vpid tsc monitor kernel_telemetry processor"
+set "HV_MODULES=driver conceal percpu vmcs vmxon vmexit ept hook persist native syscall filter vpid tsc monitor kernel_telemetry processor stealth"
 echo [1/5] Compiling hypervisor
 for %%M in (%HV_MODULES%) do (
     cl.exe /nologo /c /TC /std:c11 /kernel /O2 /Oi /GS /Zl /Zp8 /W4 /WX %HV_C_DEBUG% ^
@@ -73,7 +73,7 @@ echo [3/5] Building user-mode console
 cl.exe /nologo /TC /std:c11 /W4 /WX /O2 /GS /MT /Ishared %HV_C_DEBUG% ^
     /Fo"%HV_STAGE%\Console\\" /Fe"%HV_STAGE%\velum-console.exe" ^
     user-mode\console\main.c user-mode\console\cpuid.c user-mode\console\service.c user-mode\console\monitor.c user-mode\console\input.c user-mode\console\processor.c ^
-    /link advapi32.lib %HV_LINK_DEBUG% /pdb:"%HV_STAGE%\velum-console.pdb" /nocoffgrpinfo /incremental:no /opt:ref /opt:icf ^
+    /link advapi32.lib ntdll.lib %HV_LINK_DEBUG% /pdb:"%HV_STAGE%\velum-console.pdb" /nocoffgrpinfo /incremental:no /opt:ref /opt:icf ^
     /nxcompat /dynamicbase /manifest:embed "/manifestuac:level='requireAdministrator' uiAccess='false'"
 if errorlevel 1 goto :error
 echo [4/5] Verifying PE headers

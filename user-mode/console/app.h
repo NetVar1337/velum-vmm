@@ -21,6 +21,7 @@ int AppVerify(void);
 int AppShutdown(void);
 int AppRemoveService(void);
 int AppServiceRunning(void);
+int AppLoadStealth(const char *DriverPath);
 void AppMonitorMenu(void);
 int AppMonitorOpen(int Report);
 void AppMonitorClose(void);

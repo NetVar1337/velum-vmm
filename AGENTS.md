@@ -8,8 +8,8 @@ This repository is also vendored into `C:\Users\Admin\hvma\vendor\velum-vmm` wit
 
 ## Repository layout
 
-- `hypervisor/` — kernel driver C (`src/`) and headers (`include/`). Key modules: `driver.c` (init/teardown, drain worker), `vmcs.c`/`vmxon.c`/`vmx.asm` (VMX setup and transitions), `ept.c`/`hook.c`/`vpid.c` (mappings, EPT shadow hooks, MTF replay), `vmexit.c` (exit dispatch), `filter.c`/`kernel_telemetry.c` (guest-side capture, policies, events), `monitor.c`/`syscall.c` (IOCTL control, export resolution), `processor.c`/`tsc.c` (CPUID/TSC configuration), `persist.c`/`native.c` (persistent execution, native return).
-- `user-mode/console/` — interactive administrative console (`velum-console.exe`): `main.c` dashboard/dispatch, `service.c` SCM install/status/removal, `monitor.c` hook menus/policies/live events, `input.c`, `processor.c`, `cpuid.c`.
+- `hypervisor/` — kernel driver C (`src/`) and headers (`include/`). Key modules: `driver.c` (init/teardown, timer-driven drain work item), `vmcs.c`/`vmxon.c`/`vmx.asm` (VMX setup and transitions), `ept.c`/`hook.c`/`vpid.c` (mappings, EPT shadow hooks, MTF replay), `vmexit.c` (exit dispatch), `filter.c`/`kernel_telemetry.c` (guest-side capture, policies, events), `monitor.c`/`syscall.c` (IOCTL control, export resolution), `processor.c`/`tsc.c` (CPUID/TSC configuration), `persist.c`/`native.c` (persistent execution, native return), `stealth.c` (module-list and `\Driver` object hiding, republish-on-shutdown).
+- `user-mode/console/` — interactive administrative console (`velum-console.exe`): `main.c` dashboard/dispatch, `service.c` SCM install/status/removal plus stealth `load`/unload via `NtLoadDriver`/`NtUnloadDriver`, `monitor.c` hook menus/policies/live events, `input.c`, `processor.c`, `cpuid.c`.
 - `shared/` — kernel/user protocol headers: `control.h` (CPUID control leaf ABI), `monitor_protocol.h` (IOCTLs, config/event structs, target IDs), `kernel_telemetry.h`, `processor_config.h`.
 - `readmes/` — all documentation: `getting-started/`, `features/`, `syscalls/`, `kernel-routines/`, `technical-writeup/`, `engineering/`. Keep these in sync with behavior changes.
 - `assets/` — screenshots, animations, capture manifests. Regenerate only via real captures.
@@ -30,7 +30,9 @@ Flags are fixed in the script: hypervisor compiles `/kernel /std:c11 /W4 /WX` fr
 
 ## Run and verify
 
-No automated tests exist in this tree. Verification is manual in a **disposable Windows test VM** (snapshot first); loading the driver on the primary host is off-limits. Guest setup: Intel VT-x/EPT exposed (`vhv.enable = "TRUE"` on VMware), guest VBS/Hyper-V off (`bcdedit /set hypervisorlaunchtype off`, Memory Integrity off), temporary F7 unsigned-driver boot. Then `sc.exe create Velum ...` / `sc.exe start Velum`, and run `velum-console.exe` (admin) for the dashboard, `velum-console.exe status`, `velum-console.exe remove` for the verified shutdown + service removal flow. Closing the console is not shutdown. Full procedure: `readmes/getting-started/README.md`.
+No automated tests exist in this tree. Verification is manual in a **disposable Windows test VM** (snapshot first); loading the driver on the primary host is off-limits. Guest setup: Intel VT-x/EPT exposed (`vhv.enable = "TRUE"` on VMware), guest VBS/Hyper-V off (`bcdedit /set hypervisorlaunchtype off`, Memory Integrity off), temporary F7 unsigned-driver boot. Load either via SCM (`sc.exe create Velum ...` / `sc.exe start Velum`) or service-less via `velum-console.exe load [driver-path]` (temporary registry key + `NtLoadDriver`, key deleted immediately). Run `velum-console.exe` (admin) for the dashboard, `velum-console.exe status`, `velum-console.exe remove` for the verified shutdown + unload flow (SCM stop/delete when a service exists, `NtUnloadDriver` otherwise). Closing the console is not shutdown. Full procedure: `readmes/getting-started/README.md`; detection-surface catalog: `readmes/features/stealth/README.md`.
+
+Stealth invariants to preserve: the drain runs on a timer + system work item (never a dedicated thread); `StealthHideDriver` runs only after all fallible init; `StealthRepublishDriver` must run before `DriverUnload` is armed (NtUnloadDriver/SCM stop resolve `\Driver\Velum` by name); the console must detect the hypervisor through the control device, not only the SCM service.
 
 After any change: `build.bat` must pass clean (warnings are errors), and driver-behavior changes should be exercised in the VM with the affected hooks/policies.
 
@@ -39,7 +41,7 @@ After any change: `build.bat` must pass clean (warnings are errors), and driver-
 - English comments and documentation only.
 - C11, `/W4 /WX`; the driver is freestanding (`/kernel`, no CRT). No external libraries; kernel uses WDK APIs, console uses Win32 + `advapi32`.
 - Hypervisor naming: `Hv*`/`Hook*`/`Persist*` etc. function prefixes, `HV_*` macros, `PPER_CPU_DATA`-style pointer typedefs. Match the surrounding module's style.
-- Per-CPU state in `PPER_CPU_DATA g_PerCpuData[]`; preallocate in the exit path — no allocation, formatting or blocking at VM-exit IRQL. Telemetry formatting runs in the deferred PASSIVE-level drain worker (`HookDrainWorker`).
+- Per-CPU state in `PPER_CPU_DATA g_PerCpuData[]`; preallocate in the exit path — no allocation, formatting or blocking at VM-exit IRQL. Telemetry formatting runs in the deferred PASSIVE-level drain work item (`DrainWorkRoutine` in `driver.c`).
 - `shared/monitor_protocol.h` is the ABI: `HV_MONITOR_VERSION` bumps on layout changes; target IDs are **append-only** (retired IDs 9 and 11 stay reserved) so saved selections keep their meaning. Bump deliberately and update the console and docs together.
 - `shared/control.h`: the CPUID control leaf answers only while a console is attached; concealment must keep guest-visible CPUID/VT-x state bare-metal consistent.
 - Never commit signing keys (`*.pfx`, `*.p12`, `*.key` are gitignored) or build output (`x64/`).

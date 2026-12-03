@@ -175,6 +175,18 @@ C:\Velum\velum-console.exe status
 C:\Velum\velum-console.exe
 ```
 
+Alternatively, load without any SCM service or persistent registry record:
+
+```bat
+C:\Velum\velum-console.exe load C:\Velum\velum.sys
+```
+
+The service key exists only for the duration of the load call. In both flows
+the driver unlinks itself from the loaded-module lists and the `\Driver`
+object directory once started. The stealth flow changes nothing about the F7
+boot requirement, and `remove` unloads through `NtUnloadDriver` when no SCM
+service exists. See [stealth and detection surfaces](../features/stealth/README.md).
+
 The spaces after `type=`, `start=` and `binPath=` are intentional. If the service
 already exists, inspect its binary path; do not blindly create a second service.
 Use the old matching console's `remove` flow before replacing an active driver.

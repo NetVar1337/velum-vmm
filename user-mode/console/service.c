@@ -1,4 +1,151 @@
 #include "app.h"
+#include <winternl.h>
+
+// Not declared in winternl.h; both are exported by ntdll and usable with
+// SeLoadDriverPrivilege. The service key must exist for the duration of the
+// call; stealth load deletes it immediately afterwards so no SCM record and
+// no persistent registry key ever describe the running driver.
+__kernel_entry NTSYSCALLAPI NTSTATUS NTAPI NtLoadDriver(
+    _In_ PUNICODE_STRING DriverServiceName);
+__kernel_entry NTSYSCALLAPI NTSTATUS NTAPI NtUnloadDriver(
+    _In_ PUNICODE_STRING DriverServiceName);
+
+#define VELUM_SERVICE_KEY L"SYSTEM\\CurrentControlSet\\Services\\Velum"
+#define VELUM_SERVICE_NT  L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Velum"
+
+static int EnableLoadDriverPrivilege(void)
+{
+    HANDLE token;
+    TOKEN_PRIVILEGES privileges;
+    LUID luid;
+    if (!OpenProcessToken(GetCurrentProcess(),
+        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        AppError("Open process token", GetLastError()); return 0;
+    }
+    if (!LookupPrivilegeValueW(NULL, L"SeLoadDriverPrivilege", &luid)) {
+        AppError("Lookup load-driver privilege", GetLastError());
+        CloseHandle(token); return 0;
+    }
+    privileges.PrivilegeCount = 1;
+    privileges.Privileges[0].Luid = luid;
+    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges),
+        NULL, NULL) || GetLastError() != ERROR_SUCCESS) {
+        AppError("Enable load-driver privilege", GetLastError());
+        CloseHandle(token); return 0;
+    }
+    CloseHandle(token);
+    return 1;
+}
+
+static int CreateServiceKey(const WCHAR *ImagePath, HKEY *Key)
+{
+    LSTATUS error = RegCreateKeyExW(HKEY_LOCAL_MACHINE, VELUM_SERVICE_KEY, 0,
+        NULL, REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE | DELETE, NULL, Key, NULL);
+    if (error != ERROR_SUCCESS) { AppError("Create service key", error); return 0; }
+    if (ImagePath != NULL) {
+        error = RegSetValueExW(*Key, L"ImagePath", 0, REG_SZ,
+            (const BYTE *)ImagePath, (DWORD)((wcslen(ImagePath) + 1) * sizeof(WCHAR)));
+        if (error != ERROR_SUCCESS) {
+            AppError("Write service image path", error);
+            RegCloseKey(*Key); *Key = NULL; return 0;
+        }
+    }
+    return 1;
+}
+
+static void DeleteServiceKey(void)
+{
+    LSTATUS error = RegDeleteTreeW(HKEY_LOCAL_MACHINE, VELUM_SERVICE_KEY);
+    if (error != ERROR_SUCCESS && error != ERROR_FILE_NOT_FOUND) {
+        AppError("Delete service key", error);
+    }
+}
+
+// Stealth load: the service key exists only for the NtLoadDriver call, so SCM
+// never learns about the driver and the registry keeps no persistent record.
+// The driver hides its module and \Driver entries itself once started.
+int AppLoadStealth(const char *DriverPath)
+{
+    char fullPathA[MAX_PATH];
+    WCHAR fullPath[MAX_PATH], imagePath[MAX_PATH + 8];
+    HKEY key = NULL;
+    UNICODE_STRING serviceName;
+    NTSTATUS status;
+    DWORD length;
+
+    if (DriverPath == NULL) { DriverPath = "velum.sys"; }
+    length = GetFullPathNameA(DriverPath, MAX_PATH, fullPathA, NULL);
+    if (length == 0 || length >= MAX_PATH) {
+        AppError("Resolve driver path", GetLastError()); return 1;
+    }
+    if (GetFileAttributesA(fullPathA) == INVALID_FILE_ATTRIBUTES) {
+        AppError("Driver image not found", GetLastError()); return 1;
+    }
+    if (MultiByteToWideChar(CP_ACP, 0, fullPathA, -1, fullPath, MAX_PATH) == 0) {
+        AppError("Convert driver path", GetLastError()); return 1;
+    }
+    if (swprintf_s(imagePath, MAX_PATH + 8, L"\\??\\%s", fullPath) < 0) {
+        puts("[ERROR] Driver path is too long."); return 1;
+    }
+    if (AppServiceRunning() != 0) {
+        puts("[ERROR] An SCM-registered Velum service exists; remove it first."); return 1;
+    }
+    if (!EnableLoadDriverPrivilege()) { return 1; }
+    if (!CreateServiceKey(imagePath, &key)) { return 1; }
+    RtlInitUnicodeString(&serviceName, VELUM_SERVICE_NT);
+    status = NtLoadDriver(&serviceName);
+    DeleteServiceKey();
+    RegCloseKey(key);
+    if (status == (NTSTATUS)0xC000010E) { // STATUS_IMAGE_ALREADY_LOADED
+        puts("[ERROR] velum.sys is already loaded; use remove first."); return 1;
+    }
+    if (status < 0) {
+        fprintf(stderr, "[ERROR] NtLoadDriver failed (0x%08lX). Check the F7 "
+            "unsigned-driver boot session and Memory Integrity state.\n", (ULONG)status);
+        return 1;
+    }
+    printf("[OK] velum.sys loaded from %s; service key deleted.\n", fullPathA);
+    puts("[OK] No SCM record exists; use 'velum-console.exe remove' to shut down and unload.");
+    return 0;
+}
+
+// Unload without SCM: recreate the bare key NtUnloadDriver resolves, then call
+// it. DriverUnload is armed by the drain work item once every core reports
+// stopped, so retry while that handshake completes.
+static int AppUnloadStealth(void)
+{
+    HKEY key = NULL;
+    UNICODE_STRING serviceName;
+    NTSTATUS status = 0;
+    ULONGLONG deadline = GetTickCount64() + 15000;
+
+    if (!EnableLoadDriverPrivilege()) { return 1; }
+    if (!CreateServiceKey(NULL, &key)) { return 1; }
+    RtlInitUnicodeString(&serviceName, VELUM_SERVICE_NT);
+    for (;;) {
+        status = NtUnloadDriver(&serviceName);
+        if (status >= 0) { break; }
+        if (status == (NTSTATUS)0xC0000034) { // STATUS_OBJECT_NAME_NOT_FOUND
+            DeleteServiceKey();
+            RegCloseKey(key);
+            puts("[OK] Velum is already removed.");
+            return 0;
+        }
+        if (status != (NTSTATUS)0xC0000010 || // STATUS_INVALID_DEVICE_REQUEST
+            GetTickCount64() >= deadline) {
+            fprintf(stderr, "[ERROR] NtUnloadDriver failed (0x%08lX).\n", (ULONG)status);
+            DeleteServiceKey();
+            RegCloseKey(key);
+            return 1;
+        }
+        Sleep(100);
+    }
+    DeleteServiceKey();
+    RegCloseKey(key);
+    puts("[OK] Velum unloaded; no service record remains.");
+    return 0;
+}
 
 // 1 = the Velum driver service exists and is executing (any non-stopped
 // state), 0 = missing or stopped (the hypervisor cannot be running),
@@ -40,7 +187,10 @@ int AppRemoveService(void)
     if (!service) {
         error = GetLastError();
         CloseServiceHandle(manager);
-        if (error == ERROR_SERVICE_DOES_NOT_EXIST) { puts("[OK] Velum is already removed."); return 0; }
+        if (error == ERROR_SERVICE_DOES_NOT_EXIST) {
+            // Stealth-loaded driver: no SCM record; unload through ntdll.
+            return AppUnloadStealth();
+        }
         AppError("Open Velum", error); return 1;
     }
     for (;;) {

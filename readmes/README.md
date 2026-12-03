@@ -34,6 +34,7 @@ explains the architecture, source-level transitions, debugging sessions and runt
 - [CPUID settings](features/cpuid/README.md)
 - [Fixed TSC offset](features/tsc-offset/README.md)
 - [Diagnostics and shutdown](features/diagnostics/README.md)
+- [Stealth and detection surfaces](features/stealth/README.md)
 
 ## Nt target guides
 

@@ -31,6 +31,7 @@ CET state transfer, event reinjection and translation-cache management.
 | TSC | Apply a fixed signed offset with deadline translation and reset to zero |
 | Lifecycle | Check each participating CPU and return Windows to native execution through the shutdown flow |
 | Concealment | Guest-visible CPUID stays bare-metal consistent; the control leaf answers only while an administrative console is attached; VT-x-visible state tells one coherent "disabled in firmware" story (FEATURE_CONTROL, sticky CR4.VMXE, VMXON faults) and a startup self-check verifies it per core |
+| Self-hiding | The loaded driver is unlinked from the module lists and the `\Driver` object directory; optional stealth load leaves no SCM service or registry record, and telemetry drain runs on timer-driven system work items instead of a dedicated thread. See [stealth and detection surfaces](readmes/features/stealth/README.md) |
 | Exit surface | `#UD` interception is armed only while a UD2 entry shadow exists; everything else that can stay native does |
 
 The target catalog contains **12 Nt routines and 12 Ex/Mm routines**. The console resolves
@@ -131,6 +132,11 @@ velum-console.exe
 velum-console.exe status
 velum-console.exe remove
 ```
+
+For a service-less installation that leaves no SCM record or registry key, use
+`velum-console.exe load C:\Velum\velum.sys` instead of `sc.exe create/start`;
+`remove` then unloads through the same console. See
+[stealth and detection surfaces](readmes/features/stealth/README.md).
 
 Start with one hook and a controlled workload. Use `remove` for the shutdown and service
 removal flow; closing the console leaves the runtime installed.
