@@ -30,4 +30,7 @@ NTSTATUS TscInitializeForCore(struct _PER_CPU_DATA *Cpu); // PASSIVE, affinity p
 NTSTATUS TscWriteVmcs(struct _PER_CPU_DATA *Cpu); // Owner core, root, current VMCS.
 VOID TscLogState(struct _PER_CPU_DATA *Cpu); // PASSIVE, after successful launch.
 NTSTATUS TscSetOffsetCurrent(struct _PER_CPU_DATA *Cpu, BOOLEAN Enabled, LONG64 Ticks);
-BOOLEAN TscDeadlineMsr(struct _PER_CPU_DATA *Cpu, BOOLEAN Write, ULONG Msr, ULONG64 *Value);
+// Guest MSR reads intercepted only while a non-zero offset is active. Covers
+// IA32_TSC (read) and IA32_TSC_DEADLINE (read/write translation). Returns FALSE
+// for MSRs that stay native so the caller can inject #GP.
+BOOLEAN TscGuestMsr(struct _PER_CPU_DATA *Cpu, BOOLEAN Write, ULONG Msr, ULONG64 *Value);

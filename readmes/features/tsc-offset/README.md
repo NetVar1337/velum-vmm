@@ -40,6 +40,12 @@ values need separate translation. Zero disarms; expired/overflowing translations
 saturate. An armed deadline is rebased on changes and shutdown. Apply is serialized
 across CPUs; an unrecoverable rollback stops instead of resuming inconsistent state.
 
+While an offset is active, the IA32_TSC read is intercepted as well so
+RDMSR(IA32_TSC) cannot disagree with RDTSC/RDTSCP: the handler returns the
+unoffset root clock plus the operator offset, which is exactly the guest-visible
+timestamp. WRMSR(IA32_TSC) is not intercepted and keeps its native behavior, and
+with a zero offset neither MSR is trapped.
+
 ## Clock transitions
 
 A live offset change introduces a clock discontinuity. Deadline translation

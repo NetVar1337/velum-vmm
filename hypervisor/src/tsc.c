@@ -58,16 +58,27 @@ static NTSTATUS TscWriteChecked(PPER_CPU_DATA Cpu, ULONG Field, ULONG64 Value)
 }
 
 #define TSC_DEADLINE_MSR 0x6E0u
+#define TSC_MSR 0x10u
 
 // Only the owning core edits its bitmap, while running in VMX root. Preserve
-// all unrelated interception bits. RDTSC/RDTSCP/RDMSR(TSC) remain in hardware.
-static VOID TscDeadlineIntercept(PPER_CPU_DATA Cpu, BOOLEAN Enable)
+// all unrelated interception bits. RDTSC/RDTSCP/RDPMC and WRMSR(IA32_TSC) stay
+// in hardware; the read of IA32_TSC is intercepted so it cannot disagree with
+// the offset applied to RDTSC (SDM Vol. 3C 25.3).
+static VOID TscMsrIntercept(PPER_CPU_DATA Cpu, BOOLEAN Enable)
 {
     UCHAR *bitmap = Cpu->Persist.MsrBitmap;
-    ULONG byte = TSC_DEADLINE_MSR / 8;
-    UCHAR bit = (UCHAR)(1u << (TSC_DEADLINE_MSR % 8));
-    if (Enable) { bitmap[byte] |= bit; bitmap[2048 + byte] |= bit; }
-    else { bitmap[byte] &= (UCHAR)~bit; bitmap[2048 + byte] &= (UCHAR)~bit; }
+    ULONG deadlineByte = TSC_DEADLINE_MSR / 8, tscByte = TSC_MSR / 8;
+    UCHAR deadlineBit = (UCHAR)(1u << (TSC_DEADLINE_MSR % 8));
+    UCHAR tscBit = (UCHAR)(1u << (TSC_MSR % 8));
+    if (Enable) {
+        bitmap[deadlineByte] |= deadlineBit;
+        bitmap[2048 + deadlineByte] |= deadlineBit;
+        bitmap[tscByte] |= tscBit;
+    } else {
+        bitmap[deadlineByte] &= (UCHAR)~deadlineBit;
+        bitmap[2048 + deadlineByte] &= (UCHAR)~deadlineBit;
+        bitmap[tscByte] &= (UCHAR)~tscBit;
+    }
 }
 
 NTSTATUS TscSetOffsetCurrent(PPER_CPU_DATA Cpu, BOOLEAN Enabled, LONG64 Ticks)
@@ -109,16 +120,28 @@ NTSTATUS TscSetOffsetCurrent(PPER_CPU_DATA Cpu, BOOLEAN Enabled, LONG64 Ticks)
         if (deadline) {
             __writemsr(TSC_DEADLINE_MSR, HvDeadlineTranslate(guestDeadline, -next));
         }
-        TscDeadlineIntercept(Cpu, next != 0);
     }
+    // Applies to IA32_TSC regardless of deadline support: the read trap keeps
+    // RDMSR and RDTSC on the same offset clock.
+    TscMsrIntercept(Cpu, next != 0);
     state->Offset = next;
     return STATUS_SUCCESS;
 }
 
-BOOLEAN TscDeadlineMsr(PPER_CPU_DATA Cpu, BOOLEAN Write, ULONG Msr, ULONG64 *Value)
+BOOLEAN TscGuestMsr(PPER_CPU_DATA Cpu, BOOLEAN Write, ULONG Msr, ULONG64 *Value)
 {
     TSC_STATE *state = &Cpu->Tsc;
-    if (Msr != TSC_DEADLINE_MSR || !state->DeadlineSupported || !state->Offset) {
+    if (!state->Offset) { return FALSE; }
+    if (Msr == TSC_MSR) {
+        // WRMSR(IA32_TSC) keeps native behavior; only the read is virtualized.
+        if (Write) { return FALSE; }
+        // Root's own RDTSC is the unoffset physical clock, so adding the
+        // operator offset yields exactly the guest-visible timestamp that
+        // RDTSC/RDTSCP report in non-root. Both read paths always agree.
+        *Value = __rdtsc() + (ULONG64)state->Offset;
+        return TRUE;
+    }
+    if (Msr != TSC_DEADLINE_MSR || !state->DeadlineSupported) {
         return FALSE;
     }
     if (Write) {

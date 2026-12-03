@@ -31,6 +31,7 @@ CET state transfer, event reinjection and translation-cache management.
 | TSC | Apply a fixed signed offset with deadline translation and reset to zero |
 | Lifecycle | Check each participating CPU and return Windows to native execution through the shutdown flow |
 | Concealment | Guest-visible CPUID stays bare-metal consistent; the control leaf answers only while an administrative console is attached |
+| Exit surface | `#UD` interception is armed only while a UD2 entry shadow exists; everything else that can stay native does |
 
 The target catalog contains **12 Nt routines and 12 Ex/Mm routines**. The console resolves
 available exports and shared entry addresses on the running kernel. See the

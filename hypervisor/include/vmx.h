@@ -74,6 +74,11 @@
 #define SECONDARY_RDTSCP                 (1u << 3)
 #define SECONDARY_ENABLE_VPID            (1u << 5)
 #define SECONDARY_UNRESTRICTED_GUEST     (1u << 7)
+
+// Exception bitmap vector for #UD. The persistent runtime traps #UD only while
+// a UD2 entry shadow is installed (hook.c arms it per core); the one-shot test
+// path traps every exception (vmcs.c constant fields).
+#define EXCEPTION_BITMAP_UD              (1u << 6)
 #define EXIT_SAVE_DEBUG_CONTROLS         (1u << 2)
 #define EXIT_HOST_ADDRESS_SPACE_64       (1u << 9)
 #define EXIT_LOAD_IA32_PERF_GLOBAL_CTRL  (1u << 12)

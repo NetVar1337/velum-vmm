@@ -634,7 +634,10 @@ static NTSTATUS VmcsConfigureRuntime(PPER_CPU_DATA Cpu, ULONG Index)
     VMCS_WRITE(Cpu, Index, VMCS_EXIT_CONTROLS, exitControls, "runtime EXIT");
     VMCS_WRITE(Cpu, Index, VMCS_MSR_BITMAP,
         (ULONG64)MmGetPhysicalAddress(Cpu->Persist.MsrBitmap).QuadPart, "runtime MSR bitmap");
-    VMCS_WRITE(Cpu, Index, VMCS_EXCEPTION_BITMAP, (1u << 6), "runtime exceptions (#UD entry traps)");
+    // No exception is intercepted at launch: the guest runs its own #UD, #GP
+    // and fault paths natively. hook.c arms EXCEPTION_BITMAP_UD on the cores
+    // that own UD2 entry shadows and disarms it after the last removal.
+    VMCS_WRITE(Cpu, Index, VMCS_EXCEPTION_BITMAP, 0, "runtime exception bitmap");
     VMCS_WRITE(Cpu, Index, VMCS_GUEST_DR7, __readdr(7), "runtime DR7");
     VMCS_WRITE(Cpu, Index, VMCS_GUEST_DEBUGCTL, __readmsr(MSR_IA32_DEBUGCTL), "runtime DEBUGCTL");
     VMCS_WRITE(Cpu, Index, VMCS_GUEST_RIP,

@@ -355,6 +355,31 @@ static NTSTATUS HookPrepareOneCoreIndexed(PPER_CPU_DATA Cpu, ULONG64 TargetGpa, 
     return HookPrepareOneCoreIntoSlot(Cpu, TargetGpa, FunctionOffset, NULL, &Cpu->SyscallHooks[Index]);
 }
 
+// A two-byte entry becomes a UD2 shadow (see the shadow builder below) and is
+// only reachable while #UD is intercepted on the core that owns it; a
+// three-byte entry uses VMCALL, which exits unconditionally. The runtime
+// exception bitmap therefore carries EXCEPTION_BITMAP_UD exactly while a UD2
+// shadow is installed here. Both helpers run in VMX root only.
+static BOOLEAN HookUdShadowRemains(PPER_CPU_DATA Cpu)
+{
+    ULONG i;
+    for (i = 0; i < SYSCALL_TARGET_COUNT; ++i) {
+        PHOOK_CONTEXT hook = Cpu->SyscallHooks[i];
+        if (hook != NULL && hook->Installed && hook->ActualPatchSize == 2) { return TRUE; }
+    }
+    return FALSE;
+}
+
+static BOOLEAN HookSetUdTrap(PPER_CPU_DATA Cpu, BOOLEAN Arm)
+{
+    ULONG64 bitmap = 0;
+    if (!Cpu->Persist.Launched) { return TRUE; }
+    if (VmxRead(VMCS_EXCEPTION_BITMAP, &bitmap) != 0) { return FALSE; }
+    if (Arm) { bitmap |= (ULONG64)EXCEPTION_BITMAP_UD; }
+    else { bitmap &= ~(ULONG64)EXCEPTION_BITMAP_UD; }
+    return VmxWrite(VMCS_EXCEPTION_BITMAP, bitmap) == 0;
+}
+
 NTSTATUS HookCommitOneCore(PPER_CPU_DATA Cpu)
 {
     PHOOK_CONTEXT hook = Cpu->PendingHook;
@@ -363,6 +388,11 @@ NTSTATUS HookCommitOneCore(PPER_CPU_DATA Cpu)
     NTSTATUS status;
 
     if (hook == NULL) { return STATUS_INVALID_PARAMETER; }
+    // Arm #UD interception before the UD2 shadow becomes reachable.
+    if (hook->ActualPatchSize == 2 && !HookSetUdTrap(Cpu, TRUE)) {
+        hook->CommitStatus = STATUS_UNSUCCESSFUL;
+        return hook->CommitStatus;
+    }
 
     if (hook->PageOwner != NULL) {
         PHOOK_CONTEXT owner = hook->PageOwner;
@@ -437,6 +467,8 @@ NTSTATUS HookRemoveCommitOneCore(PPER_CPU_DATA Cpu)
     }
     hook->Installed = 0;
     HookUnlockEpt(Cpu, irql);
+    // Disarm only after the last UD2 shadow on this core is back to original.
+    if (!HookUdShadowRemains(Cpu)) { (VOID)HookSetUdTrap(Cpu, FALSE); }
     return STATUS_SUCCESS;
 }
 

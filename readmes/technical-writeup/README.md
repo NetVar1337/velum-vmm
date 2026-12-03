@@ -452,6 +452,14 @@ Editable identity rules are limited to 16 exact leaf/subleaf entries and restric
 
 The control leaf remains part of the CPUID ABI but is concealed while no administrative console is attached: unauthenticated QUERY/STOP requests and unknown commands fall through to genuine values, so guest leaf enumeration observes bare-metal behavior. Opening the control device unconceals the channel; the last handle close restores concealment. The CPL0 commit commands and the shutdown handshake are authenticated by entry RIP and CPL and are serviced regardless of concealment.
 
+### Trap surface
+
+The runtime intercepts only what each feature needs. CPUID, INVD, XSETBV and VMCALL exit unconditionally on Intel hardware (the architecture defines no control bit for them), HLT, RDTSC/RDTSCP, RDPMC, I/O, MWAIT, MONITOR, CR3/CR8 and debug-register access are not intercepted, and the MSR bitmap intercepts nothing while the TSC offset is zero. NMI interception stays because the policy return protocol depends on virtual NMIs.
+
+The exception bitmap starts empty, so guest faults and `#UD` are delivered natively. Two-byte syscall entries become UD2 shadows and therefore need `#UD` interception: [`hook.c`](../../hypervisor/src/hook.c) arms the bitmap bit on each core before that shadow becomes reachable and disarms it after the last one is restored. Three-byte entries use VMCALL, which exits unconditionally, so a guest that raises an unexpected `#UD` never observes an exit unless a UD2 shadow is installed at that moment.
+
+Fixed-length exit instructions (CPUID, RDMSR/WRMSR, WBINVD, INVD, XSETBV, HLT) advance the guest RIP from their architectural length instead of reading `EXIT_INSTRUCTION_LENGTH`; MOV to CR still reads the field because its encoding admits prefixes.
+
 The recorded demonstration changed the hypervisor vendor to `VelumLabDemo`, applied it, queried the live leaf, then reset and applied defaults. That capture predates the concealment baseline; resetting now restores the genuine identity (no overrides) without disabling the rule mechanism.
 
 ### A fixed offset is not exit compensation
@@ -463,7 +471,7 @@ guest timestamp = underlying timestamp + selected offset
 underlying deadline = guest deadline - selected offset
 ```
 
-Changing only timestamps would leave an armed deadline in the wrong domain. [`tsc.c`](../../hypervisor/src/tsc.c) translates deadlines and enables the corresponding MSR read/write intercept while a nonzero offset requires it. It preserves zero-deadline semantics and checks offset-related overflow. The source acknowledges a race during rebasing: a deadline expiring in that window can produce an extra timer interrupt.
+Changing only timestamps would leave an armed deadline in the wrong domain. [`tsc.c`](../../hypervisor/src/tsc.c) translates deadlines and enables the corresponding MSR read/write intercept while a nonzero offset requires it. It also intercepts the `IA32_TSC` read in that window and answers with the unoffset root clock plus the offset, so RDMSR(IA32_TSC) and RDTSC/RDTSCP can never disagree about the guest-visible clock; WRMSR(IA32_TSC) stays native and a zero offset traps neither MSR. It preserves zero-deadline semantics and checks offset-related overflow. The source acknowledges a race during rebasing: a deadline expiring in that window can produce an extra timer interrupt.
 
 No per-exit measurement is subtracted from the guest clock. A screenshot showing ON/100 ticks demonstrates configuration, not reduced VM-exit cost. Offset changes can alter observed clock continuity and remain explicit lab experiments. CPUID frequency leaves are not filled with guessed values when enumeration is incomplete.
 

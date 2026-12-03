@@ -159,6 +159,17 @@ static ULONG64 VmExitHandleDeferredMtf(PPER_CPU_DATA Cpu, ULONG64 Reason)
     return Cpu->Persist.Launched ? VMEXIT_ACTION_RESUME : VmExitFail(Cpu);
 }
 
+// Advance the guest RIP past an instruction whose encoding length is fixed by
+// the architecture and admits no prefixes (CPUID, RDMSR/WRMSR, WBINVD, INVD,
+// XSETBV, HLT). Skips the exit-length VMREAD that MOV to CR still needs.
+static NTSTATUS VmExitAdvanceFixed(PPER_CPU_DATA Cpu, ULONG64 Length)
+{
+    ULONG64 rip = 0;
+    UNREFERENCED_PARAMETER(Cpu);
+    if (VmxRead(VMCS_GUEST_RIP, &rip) != 0) { return STATUS_UNSUCCESSFUL; }
+    return VmxWrite(VMCS_GUEST_RIP, rip + Length);
+}
+
 // CPUID (SDM Vol. 3C 25.1.2, exit reason 10): execute the guest's requested
 // leaf/subleaf in the root, optionally spoof the result, advance GUEST_RIP, and
 // resume. The guest GPRs were saved to Cpu->GuestRegs by the exit stub; write the
@@ -168,8 +179,6 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     int leaf = (int)(GuestRax & 0xFFFFFFFFull);
     int subleaf = (int)(Cpu->GuestRegs.Rcx & 0xFFFFFFFFull);
     int regs[4];
-    ULONG64 rip = 0;
-    ULONG64 length = 0;
 
     if (Cpu->Persist.Launched && (ULONG)leaf == HV_CONTROL_LEAF &&
         PersistHandleControl(Cpu) != 0) {
@@ -203,13 +212,9 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     Cpu->GuestRegs.Rcx = (ULONG64)(ULONG)regs[2];
     Cpu->GuestRegs.Rdx = (ULONG64)(ULONG)regs[3];
 
-    // Advance the guest RIP past the CPUID. VMCS_EXIT_INSTRUCTION_LENGTH is valid
-    // for CPUID exits; CPUID is always 2 bytes (0F A2, SDM Vol. 2A) as fallback.
-    if (VmxRead(VMCS_EXIT_INSTRUCTION_LENGTH, &length) != 0 || length == 0) {
-        length = 2;
-    }
-    if (VmxRead(VMCS_GUEST_RIP, &rip) != 0) { return VmExitFail(Cpu); }
-    if (VmxWrite(VMCS_GUEST_RIP, rip + length) != 0) { return VmExitFail(Cpu); }
+    // Advance the guest RIP past the CPUID. The encoding is fixed at two bytes
+    // (0F A2, SDM Vol. 2A), so no exit-length read is needed on this path.
+    if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }
 
     // Deferred event: the drain worker logs the leaf/subleaf at PASSIVE_LEVEL.
     if (!Cpu->Persist.Launched) {
@@ -219,8 +224,8 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     return VMEXIT_ACTION_RESUME;
 }
 
-// Advance the guest RIP past the faulting instruction. VMCS_EXIT_INSTRUCTION_LENGTH
-// is valid for the instructions we emulate here; FallbackLength covers the rest.
+// Advance the guest RIP past an instruction whose length can vary with prefixes
+// (MOV to CR). Uses the exit-length field and falls back to FallbackLength.
 static NTSTATUS VmExitAdvanceRip(PPER_CPU_DATA Cpu, ULONG64 FallbackLength)
 {
     ULONG64 rip = 0;
@@ -238,7 +243,7 @@ static NTSTATUS VmExitAdvanceRip(PPER_CPU_DATA Cpu, ULONG64 FallbackLength)
 // external-interrupt exiting is off (SDM Vol. 3C 25.3, 24.4.2).
 static ULONG64 VmExitHandleHlt(PPER_CPU_DATA Cpu)
 {
-    if (VmExitAdvanceRip(Cpu, 1) != 0) { return VmExitFail(Cpu); }
+    if (VmExitAdvanceFixed(Cpu, 1) != 0) { return VmExitFail(Cpu); }  // F4
     if (VmxWrite(VMCS_GUEST_ACTIVITY_STATE, VmcsGuestHlt) != 0) { return VmExitFail(Cpu); }
     return VMEXIT_ACTION_RESUME;
 }
@@ -258,14 +263,14 @@ static ULONG64 VmExitHandleTimingMsr(PPER_CPU_DATA Cpu, BOOLEAN Write)
     ULONG64 value = ((ULONG64)(ULONG)Cpu->GuestRegs.Rdx << 32) |
         (ULONG)Cpu->GuestRegs.Rax;
     if (VmxRead(VMCS_GUEST_CS_SELECTOR, &cs) != 0) { return VmExitFail(Cpu); }
-    if ((cs & 3) || !TscDeadlineMsr(Cpu, Write, (ULONG)Cpu->GuestRegs.Rcx, &value)) {
+    if ((cs & 3) || !TscGuestMsr(Cpu, Write, (ULONG)Cpu->GuestRegs.Rcx, &value)) {
         return VmExitInjectGp(Cpu);
     }
     if (!Write) {
         Cpu->GuestRegs.Rax = (ULONG)value;
         Cpu->GuestRegs.Rdx = (ULONG)(value >> 32);
     }
-    if (VmExitAdvanceRip(Cpu, 2) != 0) { return VmExitFail(Cpu); }
+    if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 30/32
     return VMEXIT_ACTION_RESUME;
 }
 
@@ -334,7 +339,7 @@ static ULONG64 VmExitHandleXsetbv(PPER_CPU_DATA Cpu)
         return VmExitInjectGp(Cpu);
     }
     __xsetbv(index, value);
-    if (VmExitAdvanceRip(Cpu, 3) != 0) { return VmExitFail(Cpu); }  // 0F 01 D1
+    if (VmExitAdvanceFixed(Cpu, 3) != 0) { return VmExitFail(Cpu); }  // 0F 01 D1
     return VMEXIT_ACTION_RESUME;
 }
 
@@ -342,7 +347,7 @@ static ULONG64 VmExitHandleXsetbv(PPER_CPU_DATA Cpu)
 static ULONG64 VmExitHandleWbinvd(PPER_CPU_DATA Cpu)
 {
     __wbinvd();
-    if (VmExitAdvanceRip(Cpu, 2) != 0) { return VmExitFail(Cpu); }
+    if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 09/08
     return VMEXIT_ACTION_RESUME;
 }
 
@@ -351,7 +356,7 @@ static ULONG64 VmExitHandleWbinvd(PPER_CPU_DATA Cpu)
 static ULONG64 VmExitHandleInvd(PPER_CPU_DATA Cpu)
 {
     __wbinvd();
-    if (VmExitAdvanceRip(Cpu, 2) != 0) { return VmExitFail(Cpu); }
+    if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 09/08
     return VMEXIT_ACTION_RESUME;
 }
 
