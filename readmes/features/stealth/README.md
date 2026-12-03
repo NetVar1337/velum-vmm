@@ -59,15 +59,17 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
 - RDTSC/RDTSCP/`RDMSR(IA32_TSC)` execute natively (no exiting, zero MSR
   bitmap except the FEATURE_CONTROL bit), so timestamp reads carry no exit
   cost and stay consistent with the interrupt clock and leaf-15 enumeration.
-- One-shot TSC compensation defeats the classic `RDTSC;CPUID;RDTSC`
-  timing sandwich: every runtime guest CPUID arms a trap on the next
-  timestamp read (RDTSC/RDTSCP via the RDTSC-exiting control,
-  `RDMSR(IA32_TSC)` via a transient MSR-bitmap bit), which is answered with
-  the CPUID-entry TSC plus the calibrated bare-metal CPUID cost plus the
-  operator offset. The TSC offset field is never modified and hardware
-  handles every other timestamp read, so the clock cannot drift; a trapped
-  read that arrives late (interrupt, reschedule) gets the real clock instead,
-  preserving monotonicity for unrelated readers.
+- Clock compensation defeats the classic `RDTSC;CPUID;RDTSC` timing sandwich
+  *and* its cross-clock corroboration: every runtime guest CPUID opens a
+  short window covering every rate-based clock — RDTSC/RDTSCP and
+  `RDMSR(IA32_TSC)`, plus `IA32_MPERF`/`IA32_APERF` and fixed counters 1/2
+  where the CPU enumerates them — and each covered read inside the window is
+  answered as real-minus-debt, with the debt measured per exit against the
+  calibrated bare-metal CPUID cost. Every clock tells one coherent story, so
+  corroborating clocks agree with the compensated TSC instead of exposing it.
+  The window closes on the first read after a ~60 µs deadline; the TSC offset
+  field is never modified, no drift accumulates, and late reads get the real
+  clock, preserving monotonicity for unrelated readers.
 - No CR3/DR/IO/INVLPG/PAUSE/MWAIT/descriptor-table exiting; external
   interrupts are delivered natively; EPT + VPID keep translation behavior
   coherent.
@@ -98,16 +100,19 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
   revision ID and the EPT hierarchy is ordinary nonpaged memory; a scanner
   mapping physical pages can recognize them. No guest-visible API exposes
   them, but physical-memory forensics can.
-- **Aggregate and cross-core timing.** One-shot compensation makes a single
-  `RDTSC;CPUID;RDTSC` sandwich measure the native cost, but it cannot help
-  against: a tight CPUID *loop* timed with one outer timestamp pair (the
-  aggregate exit cost is real and visible), a second thread on another core
-  comparing TSC timelines during the measurement (the compensated core's
-  clock briefly lags the real one), or statistical analysis of the
-  compensated value itself (a constant synthesized cost has less jitter than
-  silicon). These are the known counters to the technique and they are
-  genuinely hard to close; compensation raises the bar from "any timing
-  check" to "a detector that correlates clocks across cores".
+- **Aggregate, retirement and off-MSR clocks.** Compensation makes a single
+  `RDTSC;CPUID;RDTSC` sandwich — corroborated by the MSR rate clocks —
+  measure the native cost, but it cannot help against: a tight CPUID *loop*
+  timed with one outer timestamp pair (the aggregate exit cost is real);
+  instruction-retirement accounting (fixed counter 0 is left native because
+  instructions retired in root cannot be rewound credibly, so a
+  cycles-vs-retirement ratio check still sees the exit); LBR/Intel PT traces,
+  which record the discontinuity structurally; MMIO clocks (HPET, ACPI PM
+  timer), which no MSR trap can reach; a second thread on another core
+  comparing TSC timelines during the window; and statistical analysis of the
+  compensated values themselves. Closing the retirement/LBR/MMIO surface
+  means virtualizing the PMU and platform timers coherently — a product-sized
+  effort and a much larger exit surface, which is its own detection signal.
 - **FEATURE_CONTROL read cost.** The locked-off firmware story requires
   intercepting that MSR read, so a detector that *times* `RDMSR(0x3A)` sees
   exit latency. The alternative story (VT-x enabled-but-idle) trades this for

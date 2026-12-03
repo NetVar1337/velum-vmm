@@ -90,6 +90,11 @@ static CONCEAL_CPUID_SAMPLE g_ConcealBaseline[MAXIMUM_PROCESSORS][CONCEAL_CPUID_
 static BOOLEAN g_ConcealCaptured;
 static BOOLEAN g_ConcealOuterHypervisor;
 static ULONG64 g_CpuidNativeCost = ~(ULONG64)0;
+// Platform clock-capability snapshot for the compensation window (vmexit.c):
+// MPERF/APERF exist per CPUID.06H:ECX[0]; fixed counters 1/2 (core and
+// reference cycles) exist when CPUID.0AH:EDX[4:0] reports at least three.
+static BOOLEAN g_CompensateMperfAperf;
+static BOOLEAN g_CompensateFixedCycles;
 
 // TRUE when the bare-metal baseline itself was taken under an outer hypervisor
 // (nested VMX): leaf-1 bit 31 was set before launch. In that environment the
@@ -104,6 +109,16 @@ BOOLEAN ConcealOuterHypervisorVisible(VOID)
 ULONG64 ConcealNativeCpuidCost(VOID)
 {
     return g_CpuidNativeCost;
+}
+
+// Bit 0: MPERF/APERF readable. Bit 1: fixed counters 1/2 present. Platform
+// wide (homogeneous cores); sampled on core 0 during ConcealCaptureAll.
+ULONG ConcealCompensateCaps(VOID)
+{
+    ULONG caps = 0;
+    if (g_CompensateMperfAperf) { caps |= 1u; }
+    if (g_CompensateFixedCycles) { caps |= 2u; }
+    return caps;
 }
 
 // Arms the permanent IA32_FEATURE_CONTROL read interception on a freshly
@@ -169,6 +184,10 @@ NTSTATUS ConcealCaptureAll(VOID)
     maxBasic = (ULONG)regs[0];
     __cpuidex(regs, (int)0x80000000u, 0);
     maxExtended = (ULONG)regs[0];
+    __cpuidex(regs, 6, 0);
+    g_CompensateMperfAperf = ((ULONG)regs[2] & 1u) != 0;
+    __cpuidex(regs, 0xA, 0);
+    g_CompensateFixedCycles = ((ULONG)regs[3] & 0x1Fu) >= 3u;
     for (e = 0; e < CONCEAL_CPUID_ENTRIES; ++e) {
         g_CpuidResolved[e] = s_CpuidTable[e];
         if (g_CpuidResolved[e].Leaf == CONCEAL_LEAF_MAX_BASIC_PLUS) {

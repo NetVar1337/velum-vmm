@@ -30,3 +30,9 @@ BOOLEAN ConcealOuterHypervisorVisible(VOID);
 // entry-TSC + this cost, so a RDTSC;CPUID;RDTSC sandwich measures the native
 // round trip instead of the VM-exit cost.
 ULONG64 ConcealNativeCpuidCost(VOID);
+
+// Clock capabilities for the compensation window, sampled on core 0 during
+// ConcealCaptureAll (platform-wide on homogeneous cores). Bit 0: MPERF/APERF
+// readable (CPUID.06H:ECX[0]); bit 1: fixed counters 1/2 present
+// (CPUID.0AH:EDX[4:0] >= 3).
+ULONG ConcealCompensateCaps(VOID);

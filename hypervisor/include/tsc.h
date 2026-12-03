@@ -23,8 +23,10 @@ typedef struct _TSC_STATE {
     BOOLEAN DeadlineSupported;
 } TSC_STATE;
 
-// Fixed offset only; never measure/compensate VM-exit duration or change scaling.
-// Runtime changes are experimental clock discontinuities, not clock calibration.
+// Fixed offset only; never change scaling here. (The clock-compensation
+// window in vmexit.c is a separate, transient mechanism that never touches
+// the offset or multiplier.) Runtime changes are experimental clock
+// discontinuities, not clock calibration.
 struct _PER_CPU_DATA;
 NTSTATUS TscInitializeForCore(struct _PER_CPU_DATA *Cpu); // PASSIVE, affinity pinned.
 NTSTATUS TscWriteVmcs(struct _PER_CPU_DATA *Cpu); // Owner core, root, current VMCS.
