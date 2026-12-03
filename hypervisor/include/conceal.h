@@ -23,3 +23,10 @@ VOID ConcealMsrBitmapPrepare(PVOID MsrBitmap);
 // preserves it instead of clearing, keeping leaf 1 consistent with the outer
 // vendor leaves. FALSE until ConcealCaptureAll has run.
 BOOLEAN ConcealOuterHypervisorVisible(VOID);
+
+// Best-of-N bare-metal CPUID cost measured on core 0 before launch
+// (~(ULONG64)0 until ConcealCaptureAll has run). The one-shot TSC compensation
+// in vmexit.c answers the trapped post-CPUID timestamp read with
+// entry-TSC + this cost, so a RDTSC;CPUID;RDTSC sandwich measures the native
+// round trip instead of the VM-exit cost.
+ULONG64 ConcealNativeCpuidCost(VOID);

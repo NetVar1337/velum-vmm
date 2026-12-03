@@ -101,6 +101,11 @@ BOOLEAN ConcealOuterHypervisorVisible(VOID)
     return g_ConcealCaptured && g_ConcealOuterHypervisor;
 }
 
+ULONG64 ConcealNativeCpuidCost(VOID)
+{
+    return g_CpuidNativeCost;
+}
+
 // Arms the permanent IA32_FEATURE_CONTROL read interception on a freshly
 // allocated, zeroed MSR bitmap (read-low half, SDM Vol. 3C 24.6.9). Unlike the
 // TSC pair, which is armed only while an offset is active, this bit is never

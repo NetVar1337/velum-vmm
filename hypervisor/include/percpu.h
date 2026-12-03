@@ -103,6 +103,14 @@ typedef struct __declspec(align(64)) _PER_CPU_DATA {
     HV_NATIVE_STATE Native;
     VPID_STATE Vpid;
     TSC_STATE Tsc;
+    // One-shot TSC compensation (vmexit.c): armed by each runtime guest CPUID
+    // exit, consumed by the next RDTSC/RDTSCP/RDMSR(IA32_TSC) on this core.
+    // CompensateMsrOwned records that the IA32_TSC read-trap bit in the MSR
+    // bitmap was set by the compensation path (not the operator offset), so
+    // consuming the window restores the bitmap exactly.
+    ULONG64 CompensateEntryTsc;
+    BOOLEAN CompensateArmed;
+    BOOLEAN CompensateMsrOwned;
     HV_PROCESSOR_CONFIG ProcessorConfig;
     volatile LONG ProcessorCommitStatus;
 } PER_CPU_DATA, *PPER_CPU_DATA;

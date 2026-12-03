@@ -59,6 +59,15 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
 - RDTSC/RDTSCP/`RDMSR(IA32_TSC)` execute natively (no exiting, zero MSR
   bitmap except the FEATURE_CONTROL bit), so timestamp reads carry no exit
   cost and stay consistent with the interrupt clock and leaf-15 enumeration.
+- One-shot TSC compensation defeats the classic `RDTSC;CPUID;RDTSC`
+  timing sandwich: every runtime guest CPUID arms a trap on the next
+  timestamp read (RDTSC/RDTSCP via the RDTSC-exiting control,
+  `RDMSR(IA32_TSC)` via a transient MSR-bitmap bit), which is answered with
+  the CPUID-entry TSC plus the calibrated bare-metal CPUID cost plus the
+  operator offset. The TSC offset field is never modified and hardware
+  handles every other timestamp read, so the clock cannot drift; a trapped
+  read that arrives late (interrupt, reschedule) gets the real clock instead,
+  preserving monotonicity for unrelated readers.
 - No CR3/DR/IO/INVLPG/PAUSE/MWAIT/descriptor-table exiting; external
   interrupts are delivered natively; EPT + VPID keep translation behavior
   coherent.
@@ -89,14 +98,16 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
   revision ID and the EPT hierarchy is ordinary nonpaged memory; a scanner
   mapping physical pages can recognize them. No guest-visible API exposes
   them, but physical-memory forensics can.
-- **CPUID exit cost.** CPUID has no "do not exit" control, so every guest
-  CPUID pays the VM-exit round trip (hundreds to thousands of cycles versus
-  tens native). A detector that times CPUID in a tight loop — the standard
-  hypervisor timing test — can measure this. The driver logs the measured
-  overhead at startup (non-quiet builds); it is irreducible for any design
-  that must intercept CPUID, and compensating the TSC around exits would
-  desynchronize the TSC from the interrupt clock, which is itself a detection
-  signal.
+- **Aggregate and cross-core timing.** One-shot compensation makes a single
+  `RDTSC;CPUID;RDTSC` sandwich measure the native cost, but it cannot help
+  against: a tight CPUID *loop* timed with one outer timestamp pair (the
+  aggregate exit cost is real and visible), a second thread on another core
+  comparing TSC timelines during the measurement (the compensated core's
+  clock briefly lags the real one), or statistical analysis of the
+  compensated value itself (a constant synthesized cost has less jitter than
+  silicon). These are the known counters to the technique and they are
+  genuinely hard to close; compensation raises the bar from "any timing
+  check" to "a detector that correlates clocks across cores".
 - **FEATURE_CONTROL read cost.** The locked-off firmware story requires
   intercepting that MSR read, so a detector that *times* `RDMSR(0x3A)` sees
   exit latency. The alternative story (VT-x enabled-but-idle) trades this for

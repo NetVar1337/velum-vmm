@@ -185,6 +185,95 @@ static BOOLEAN VmExitInCpuidProbe(VOID)
         rip < (ULONG64)(ULONG_PTR)HvGuestCpuidProbe + 64u;
 }
 
+// ---- one-shot TSC compensation --------------------------------------------
+// A guest CPUID always pays the VM-exit round trip, which the classic
+// RDTSC;CPUID;RDTSC sandwich measures directly. After every runtime guest
+// CPUID the handler arms a one-shot trap on the next timestamp read (RDTSC,
+// RDTSCP via the RDTSC-exiting control; RDMSR(IA32_TSC) via a transient MSR
+// bitmap bit) and answers it with entry-TSC + calibrated bare-metal CPUID
+// cost + operator offset, so the sandwich measures the native cost. The TSC
+// offset field is never modified and no epoch shifts: outside the single
+// trapped read every timestamp instruction executes in hardware, so the clock
+// cannot drift. If an interrupt or reschedule delayed the trapped read beyond
+// a small window, the real clock is returned instead — monotonicity for
+// unrelated readers beats consistency for the one measurement.
+
+#define COMPENSATE_TSC_MSR       0x10u       // IA32_TSC (SDM Vol. 4, Table 2-2)
+#define COMPENSATE_WINDOW_CYCLES 200000ull   // ~60 us at 3.3 GHz
+
+// Arm the one-shot window after a runtime guest CPUID. Returns the dispatch
+// action; failures take the shared cannot-continue path.
+static ULONG64 VmExitCompensateArm(PPER_CPU_DATA Cpu, ULONG64 EntryTsc)
+{
+    ULONG64 primary = 0;
+    ULONG64 cost = ConcealNativeCpuidCost();
+    if (cost == ~(ULONG64)0 || cost == 0) { return VMEXIT_ACTION_RESUME; }
+    // The RDTSC-exiting control must be settable on this CPU (MSR 0x484).
+    if ((Cpu->Capabilities.Primary.Allowed1 & PRIMARY_RDTSC_EXITING) == 0) {
+        return VMEXIT_ACTION_RESUME;
+    }
+    if (VmxRead(VMCS_PRIMARY_PROCESSOR_BASED_CONTROLS, &primary) != 0 ||
+        VmxWrite(VMCS_PRIMARY_PROCESSOR_BASED_CONTROLS,
+            primary | PRIMARY_RDTSC_EXITING) != 0) {
+        return VmExitFail(Cpu);
+    }
+    // Trap RDMSR(IA32_TSC) for the same window unless the operator offset
+    // already keeps that read trapped (tsc.c owns the bit in that case).
+    if (Cpu->Tsc.Offset == 0) {
+        ((UCHAR *)Cpu->Persist.MsrBitmap)[COMPENSATE_TSC_MSR / 8] |=
+            (UCHAR)(1u << (COMPENSATE_TSC_MSR % 8));
+        Cpu->CompensateMsrOwned = TRUE;
+    }
+    Cpu->CompensateEntryTsc = EntryTsc;
+    Cpu->CompensateArmed = TRUE;
+    return VMEXIT_ACTION_RESUME;
+}
+
+// Consume the window and produce the guest-visible timestamp. Clears the
+// transient controls exactly: the RDTSC-exiting bit, and the IA32_TSC read
+// trap only if this path set it.
+static BOOLEAN VmExitCompensateConsume(PPER_CPU_DATA Cpu, ULONG64 *Value)
+{
+    ULONG64 primary = 0, real;
+    if (VmxRead(VMCS_PRIMARY_PROCESSOR_BASED_CONTROLS, &primary) != 0 ||
+        VmxWrite(VMCS_PRIMARY_PROCESSOR_BASED_CONTROLS,
+            primary & ~(ULONG64)PRIMARY_RDTSC_EXITING) != 0) {
+        return FALSE;
+    }
+    if (Cpu->CompensateMsrOwned) {
+        UCHAR bit = (UCHAR)(1u << (COMPENSATE_TSC_MSR % 8));
+        ((UCHAR *)Cpu->Persist.MsrBitmap)[COMPENSATE_TSC_MSR / 8] &= (UCHAR)~bit;
+        Cpu->CompensateMsrOwned = FALSE;
+    }
+    Cpu->CompensateArmed = FALSE;
+    real = __rdtsc();
+    if (real - Cpu->CompensateEntryTsc <= COMPENSATE_WINDOW_CYCLES) {
+        *Value = Cpu->CompensateEntryTsc + ConcealNativeCpuidCost() +
+            (ULONG64)Cpu->Tsc.Offset;
+    } else {
+        *Value = real + (ULONG64)Cpu->Tsc.Offset;
+    }
+    return TRUE;
+}
+
+// RDTSC/RDTSCP exit while the one-shot window is armed (reasons 16/51).
+static ULONG64 VmExitHandleCompensatedTsc(PPER_CPU_DATA Cpu, BOOLEAN IsRdtscp)
+{
+    ULONG64 value = 0;
+    if (!VmExitCompensateConsume(Cpu, &value)) { return VmExitFail(Cpu); }
+    Cpu->GuestRegs.Rax = (ULONG)value;
+    Cpu->GuestRegs.Rdx = (ULONG)(value >> 32);
+    if (IsRdtscp) {
+        unsigned int aux = 0;
+        (VOID)__rdtscp(&aux);   // TSC_AUX is per-core state, identical in root
+        Cpu->GuestRegs.Rcx = aux;
+        if (VmExitAdvanceFixed(Cpu, 3) != 0) { return VmExitFail(Cpu); }  // 0F 01 F9
+    } else {
+        if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 31
+    }
+    return VMEXIT_ACTION_RESUME;
+}
+
 // CPUID (SDM Vol. 3C 25.1.2, exit reason 10): execute the guest's requested
 // leaf/subleaf in the root, optionally spoof the result, advance GUEST_RIP, and
 // resume. The guest GPRs were saved to Cpu->GuestRegs by the exit stub; write the
@@ -194,6 +283,9 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     int leaf = (int)(GuestRax & 0xFFFFFFFFull);
     int subleaf = (int)(Cpu->GuestRegs.Rcx & 0xFFFFFFFFull);
     int regs[4];
+    // Sample the clock as early as possible: this approximates the guest's
+    // CPUID-entry TSC for the one-shot compensation window armed below.
+    ULONG64 entryTsc = __rdtsc();
 
     if (Cpu->Persist.Launched && (ULONG)leaf == HV_CONTROL_LEAF &&
         PersistHandleControl(Cpu) != 0) {
@@ -242,9 +334,12 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     // Deferred event: the drain worker logs the leaf/subleaf at PASSIVE_LEVEL.
     if (!Cpu->Persist.Launched) {
         HookEnqueue(Cpu, HOOK_EVENT_CPUID, HOOK_CPUID_PACK(leaf, subleaf));
+        return VMEXIT_ACTION_RESUME;
     }
 
-    return VMEXIT_ACTION_RESUME;
+    // Runtime guest CPUID: arm the one-shot timestamp trap so a
+    // RDTSC;CPUID;RDTSC measurement observes the calibrated native cost.
+    return VmExitCompensateArm(Cpu, entryTsc);
 }
 
 // Advance the guest RIP past an instruction whose length can vary with prefixes
@@ -297,6 +392,15 @@ static ULONG64 VmExitHandleTimingMsr(PPER_CPU_DATA Cpu, BOOLEAN Write)
         if (Write) { return VmExitInjectGp(Cpu); }
         value = (Cpu->Capabilities.FeatureControl & ~(ULONG64)FEATURE_VMX_OUTSIDE_SMX) |
             FEATURE_LOCK;
+        Cpu->GuestRegs.Rax = (ULONG)value;
+        Cpu->GuestRegs.Rdx = (ULONG)(value >> 32);
+        if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 32
+        return VMEXIT_ACTION_RESUME;
+    }
+    // RDMSR(IA32_TSC) inside an armed compensation window: same synthesized
+    // timestamp as the RDTSC path, so the MSR alias cannot disagree with it.
+    if (msr == COMPENSATE_TSC_MSR && !Write && Cpu->CompensateArmed) {
+        if (!VmExitCompensateConsume(Cpu, &value)) { return VmExitFail(Cpu); }
         Cpu->GuestRegs.Rax = (ULONG)value;
         Cpu->GuestRegs.Rdx = (ULONG)(value >> 32);
         if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 32
@@ -604,8 +708,8 @@ static ULONG VmExitPrepareEvents(ULONG64 Reason)
 // the ACTION_EXIT path. Never logs, allocates, blocks, or takes a blocking lock.
 ULONG64 VmExitDispatch(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
 {
-    // No per-exit TSC measurement or compensation. A fixed operator-selected
-    // offset is committed separately; hardware handles timestamp instructions.
+    // TSC compensation is one-shot per CPUID (armed/consumed below); there is
+    // no per-exit measurement and the offset field is never touched here.
     ULONG64 reason = 0;
     ULONG result = VmxRead(VMCS_EXIT_REASON, &reason);
     Cpu->ExitReasonValid = result == 0;
@@ -672,6 +776,13 @@ ULONG64 VmExitDispatch(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
 
     case EXIT_REASON_CPUID:
         return VmExitHandleCpuid(Cpu, GuestRax);
+
+    case EXIT_REASON_RDTSC:
+    case EXIT_REASON_RDTSCP:
+        // The RDTSC-exiting control is set only while a compensation window is
+        // armed; an exit without one means the controls were corrupted.
+        if (!Cpu->CompensateArmed) { return VmExitFail(Cpu); }
+        return VmExitHandleCompensatedTsc(Cpu, reason == EXIT_REASON_RDTSCP);
 
     case EXIT_REASON_HLT:
         return VmExitHandleHlt(Cpu);

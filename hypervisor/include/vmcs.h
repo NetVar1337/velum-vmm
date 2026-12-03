@@ -89,6 +89,8 @@
 #define VMCS_EXIT_REASON 0x00004402u // SDM Vol. 3D B.3.2.
 #define EXIT_REASON_VMCALL 18u // SDM Vol. 3C 25.1.2 (basic exit reason for VMCALL).
 #define EXIT_REASON_CPUID  10u // SDM Vol. 3C 25.1.2 (basic exit reason for CPUID).
+#define EXIT_REASON_RDTSC  16u // SDM Vol. 3C Appendix C (RDTSC exiting control).
+#define EXIT_REASON_RDTSCP 51u // SDM Vol. 3C Appendix C (RDTSC exiting control).
 // exit reasons (SDM Vol. 3C Appendix C basic exit reasons).
 #define EXIT_REASON_TRIPLE_FAULT 2u  // guest triple faulted (shutdown).
 #define EXIT_REASON_INIT         3u  // INIT IPI arrived.
