@@ -171,6 +171,20 @@ static NTSTATUS VmExitAdvanceFixed(PPER_CPU_DATA Cpu, ULONG64 Length)
     return VmxWrite(VMCS_GUEST_RIP, rip + Length);
 }
 
+// The spoofed hypervisor-vendor leaves exist only for the pre-launch CPUID
+// self-test. Serving them to any guest during the load window would leak a
+// hypervisor vendor to a racing detector and contradict the cleared leaf-1
+// bit 31, so the spoof is bound to the probe stub's RIP. Every other guest
+// sees genuine hardware values, which on bare metal return zeros for
+// 0x40000000+ (SDM Vol. 2A), consistent with the concealed story.
+static BOOLEAN VmExitInCpuidProbe(VOID)
+{
+    ULONG64 rip = 0;
+    if (VmxRead(VMCS_GUEST_RIP, &rip) != 0) { return FALSE; }
+    return rip >= (ULONG64)(ULONG_PTR)HvGuestCpuidProbe &&
+        rip < (ULONG64)(ULONG_PTR)HvGuestCpuidProbe + 64u;
+}
+
 // CPUID (SDM Vol. 3C 25.1.2, exit reason 10): execute the guest's requested
 // leaf/subleaf in the root, optionally spoof the result, advance GUEST_RIP, and
 // resume. The guest GPRs were saved to Cpu->GuestRegs by the exit stub; write the
@@ -201,12 +215,14 @@ static ULONG64 VmExitHandleCpuid(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
         if (!ConcealOuterHypervisorVisible()) {
             regs[2] &= 0x7FFFFFFF;
         }
-    } else if (!Cpu->Persist.Launched && leaf == 0x40000000) {
+    } else if (!Cpu->Persist.Launched && leaf == 0x40000000 &&
+        VmExitInCpuidProbe()) {
         regs[0] = (int)HV_HYPERVISOR_MAX_LEAF;    // EAX = max hypervisor leaf
         regs[1] = (int)HV_HYPERVISOR_VENDOR_EBX;  // EBX = "Velu"
         regs[3] = (int)HV_HYPERVISOR_VENDOR_EDX;  // EDX = "m   "
         regs[2] = (int)HV_HYPERVISOR_VENDOR_ECX;  // ECX = "    "
-    } else if (!Cpu->Persist.Launched && leaf == 0x40000001) {
+    } else if (!Cpu->Persist.Launched && leaf == 0x40000001 &&
+        VmExitInCpuidProbe()) {
         regs[0] = (int)HV_HYPERVISOR_INTERFACE;   // EAX = stable control ABI signature.
     }
     if (Cpu->Persist.Launched) {

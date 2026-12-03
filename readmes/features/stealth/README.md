@@ -47,7 +47,10 @@ SCM/registry record from the equation.
 Mitigated, with per-core startup self-checks (`conceal.c`):
 
 - CPUID leaf-1 hypervisor-present bit cleared; vendor leaves `0x40000000+`
-  pass through genuine hardware values once the runtime is launched.
+  pass through genuine hardware values once the runtime is launched, and even
+  during the pre-launch load window the spoofed self-test vendor is served
+  only to the probe stub's RIP — any other guest sees genuine zeros, so no
+  racing detector can catch a vendor claim that contradicts the cleared bit.
 - The control leaf answers only while an administrative console is attached;
   otherwise QUERY/STOP/unknown commands all return genuine hardware values.
 - `IA32_FEATURE_CONTROL` reads as locked with VMX-outside-SMX clear (a
@@ -64,10 +67,19 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
 
 - **Image-load telemetry.** The OS itself reports the driver load before any
   Velum code runs: ETW image-load providers and Sysmon Event ID 6 record the
-  image path at load time, and CI keeps signature-validation caches (for
-  example the PiDDB cache and the kernel hash bucket list) whose cleanup
-  requires build-specific pattern scans this project does not ship. Hiding
-  starts after load; the load event itself is not retroactively erasable.
+  image path at load time, and CI keeps signature-validation caches (the PiDDB
+  cache and the kernel hash bucket list) that record the loaded file's name
+  and hash. Every one of these records the *filename you load from*, so load
+  from a bland path and filename — attribution then requires content
+  analysis, not a name lookup. Scrubbing the CI caches in place requires
+  build-specific pattern scans this project deliberately does not ship
+  untested; a wrong signature is a bugcheck, not a missed cleanup.
+- **VMXON/`RDMSR` fault latency.** The firmware VT-x-disabled story emulates
+  the correct fault for `VMXON` and intercepted `FEATURE_CONTROL` reads, but
+  the emulation pays a VM-exit round trip, so a detector that *times* these
+  faults sees latency no bare-metal fault has. Executing `VMXON` is rare and
+  disruptive for a detector, which is why the story favors the common cheap
+  probes; the residual is real nonetheless.
 - **Unbacked executable memory.** With the module entry unlinked, the driver's
   pages are executable kernel memory not backed by any listed module. Scanners
   that walk page tables or pool for unbacked executable regions can attribute
@@ -102,6 +114,33 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
   paths slightly changes instruction-latency distributions. Long-window
   statistical detectors can, in principle, attribute this; no thin hypervisor
   fully closes it.
+
+## Operator-side hygiene
+
+The remaining attribution surface is operational, not code:
+
+- Load from a bland driver filename and path; every OS-level record (ETW,
+  Sysmon, CI caches) stores that name. Delete the file after `load` succeeds.
+- Rename `velum-console.exe` if process-name enumeration matters; the window
+  title is already neutral, but the binary name and on-disk strings are not.
+- Use the `stealth` build for anything past a debugging session; the plain
+  release binary narrates startup to the debug stream.
+- Hooks off when timing-sensitive workloads run; every enabled hook adds
+  measurable latency to its entry page.
+
+## What "perfect" would actually require
+
+Full untraceability is not attainable by this design, and it is worth being
+precise about why. Closing the remaining residuals would take: a
+production-signed driver (removes the test-signing posture — an operational
+and procurement matter, not code); a manual-mapping loader with no
+`NtLoadDriver` call at all (removes image-load ETW and the CI caches, but the
+standard route there is a known-vulnerable signed driver, which Microsoft's
+vulnerable-driver blocklist and every EDR already flag — a louder signal than
+the one it removes); build-specific CI-cache surgery (not shipped untested,
+see above); and a CPUID that does not exit (architecturally impossible — the
+instruction has no passthrough control). The code closes every surface that
+can be closed in software; the rest is physics, procurement and operations.
 
 ## Verification
 

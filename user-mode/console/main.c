@@ -142,7 +142,9 @@ int main(int argc, char **argv)
 {
     int selection, result = 0;
     (void)setvbuf(stdout, g_OutputBuffer, _IOFBF, sizeof(g_OutputBuffer));
-    SetConsoleTitleW(L"Velum | Control Console");
+    // Neutral title: window titles are enumerable by any process, so the
+    // console does not advertise the product name to casual enumeration.
+    SetConsoleTitleW(L"Control Console");
     SetConsoleCtrlHandler(ConsoleControl, TRUE);
     if (argc >= 2) {
         if (strcmp(argv[1], "status") == 0 && argc == 2) { return AppVerify(); }
