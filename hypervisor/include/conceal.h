@@ -12,3 +12,8 @@
 // Both run at PASSIVE_LEVEL with pinned per-core affinity.
 NTSTATUS ConcealCaptureAll(VOID);    // DriverEntry, before the first VMXON/launch.
 NTSTATUS ConcealSelfCheckAll(VOID);  // DriverEntry, after PersistLaunchAllCores.
+
+// Arms the permanent IA32_FEATURE_CONTROL read interception on a zeroed MSR
+// bitmap (read-low half). Call once per core right after allocation; the bit
+// is never cleared, unlike the TSC pair armed only while an offset is active.
+VOID ConcealMsrBitmapPrepare(PVOID MsrBitmap);

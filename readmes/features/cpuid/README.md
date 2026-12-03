@@ -62,9 +62,13 @@ leaves as the guest: every register must match the baseline, leaf-1 ECX bit 31
 must be clear, and the check also performs detector-style LSTAR and
 SYSENTER_EIP read-modify-write cycles under CLI/STI plus a TSC rate
 validation (timed windows against the shared-page interrupt clock, the leaf-15
-enumeration, RDMSR(IA32_TSC) and RDTSCP). A nested VMX baseline (leaf-1 bit 31
-set by an outer hypervisor) is reported, not treated as a mismatch. Any real
-mismatch fails the driver load with a rollback.
+enumeration, RDMSR(IA32_TSC) and RDTSCP). The VT-x-visible story is verified
+too: IA32_FEATURE_CONTROL must read back locked with VMX disabled, and a
+CR4.VMXE write must be sticky and restore cleanly, matching firmware with VT-x
+disabled. The one irreducible residual, the CPUID VM-exit round trip, is
+logged as a measured cycle count instead of being claimed away. A nested VMX
+baseline (leaf-1 bit 31 set by an outer hypervisor) is reported, not treated as
+a mismatch. Any real mismatch fails the driver load with a rollback.
 
 Applied settings survive console reconnect, reset on driver reload, and are not
 stored in the filter profile. CPUID Apply/Reset leaves TSC settings unchanged.

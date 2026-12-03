@@ -30,7 +30,7 @@ CET state transfer, event reinjection and translation-cache management.
 | CPUID | Genuine identity by default; apply and query optional rules, then restore defaults |
 | TSC | Apply a fixed signed offset with deadline translation and reset to zero |
 | Lifecycle | Check each participating CPU and return Windows to native execution through the shutdown flow |
-| Concealment | Guest-visible CPUID stays bare-metal consistent; the control leaf answers only while an administrative console is attached |
+| Concealment | Guest-visible CPUID stays bare-metal consistent; the control leaf answers only while an administrative console is attached; VT-x-visible state tells one coherent "disabled in firmware" story (FEATURE_CONTROL, sticky CR4.VMXE, VMXON faults) and a startup self-check verifies it per core |
 | Exit surface | `#UD` interception is armed only while a UD2 entry shadow exists; everything else that can stay native does |
 
 The target catalog contains **12 Nt routines and 12 Ex/Mm routines**. The console resolves

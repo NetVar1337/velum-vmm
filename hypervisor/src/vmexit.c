@@ -262,10 +262,24 @@ static ULONG64 VmExitHandleTimingMsr(PPER_CPU_DATA Cpu, BOOLEAN Write)
     ULONG64 cs = 0;
     ULONG64 value = ((ULONG64)(ULONG)Cpu->GuestRegs.Rdx << 32) |
         (ULONG)Cpu->GuestRegs.Rax;
+    ULONG msr = (ULONG)Cpu->GuestRegs.Rcx;
     if (VmxRead(VMCS_GUEST_CS_SELECTOR, &cs) != 0) { return VmExitFail(Cpu); }
-    if ((cs & 3) || !TscGuestMsr(Cpu, Write, (ULONG)Cpu->GuestRegs.Rcx, &value)) {
-        return VmExitInjectGp(Cpu);
+    if ((cs & 3) != 0) { return VmExitInjectGp(Cpu); }
+    // Firmware VT-x-disabled story (SDM Vol. 3C 2.2, MSR 0x3A): the read bitmap
+    // traps this MSR, so the guest sees the lock set and VMX-outside-SMX clear,
+    // matching the #GP(0) a VMXON takes under a locked-off firmware. Writes
+    // stay native: the real MSR is locked too, so hardware raises the same
+    // #GP(0) that a locked firmware would. SMX state passes through genuinely.
+    if (msr == MSR_IA32_FEATURE_CONTROL) {
+        if (Write) { return VmExitInjectGp(Cpu); }
+        value = (Cpu->Capabilities.FeatureControl & ~(ULONG64)FEATURE_VMX_OUTSIDE_SMX) |
+            FEATURE_LOCK;
+        Cpu->GuestRegs.Rax = (ULONG)value;
+        Cpu->GuestRegs.Rdx = (ULONG)(value >> 32);
+        if (VmExitAdvanceFixed(Cpu, 2) != 0) { return VmExitFail(Cpu); }  // 0F 32
+        return VMEXIT_ACTION_RESUME;
     }
+    if (!TscGuestMsr(Cpu, Write, msr, &value)) { return VmExitInjectGp(Cpu); }
     if (!Write) {
         Cpu->GuestRegs.Rax = (ULONG)value;
         Cpu->GuestRegs.Rdx = (ULONG)(value >> 32);
@@ -290,8 +304,12 @@ static ULONG64 VmExitHandleCr(PPER_CPU_DATA Cpu)
         ((value | CR4_VMXE) & Cpu->Capabilities.Cr4Fixed0) != Cpu->Capabilities.Cr4Fixed0) {
         return VmExitInjectGp(Cpu);
     }
+    // The shadow mirrors the guest's written VMXE bit: bare-metal CR4 writes
+    // are sticky, so a dropped bit is a detectable tell. Only the masked bit
+    // reads from the shadow; the real guest CR4 keeps VMXE forced on so VMX
+    // operation survives regardless of what the guest writes.
     if (VmxWrite(VMCS_GUEST_CR4, value | CR4_VMXE) != 0 ||
-        VmxWrite(VMCS_CR4_READ_SHADOW, value & ~CR4_VMXE) != 0 ||
+        VmxWrite(VMCS_CR4_READ_SHADOW, value) != 0 ||
         VmExitAdvanceRip(Cpu, 3) != 0) { return VmExitFail(Cpu); }
     return VMEXIT_ACTION_RESUME;
 }
@@ -371,6 +389,20 @@ static ULONG64 VmExitInjectUd(PPER_CPU_DATA Cpu, ULONG64 Reason)
     }
     (VOID)VmxWrite(VMCS_ENTRY_EXCEPTION_ERROR_CODE, 0);
     return VMEXIT_ACTION_RESUME;
+}
+
+// VMXON under the firmware VT-x-disabled story. The guest-visible CR4.VMXE is
+// sticky, so both genuine outcomes are emulated exactly: with the shadow bit
+// clear the instruction executes outside VMX operation and raises #UD
+// (SDM Vol. 3C 30.4); with it set, the (emulated, locked-off) FEATURE_CONTROL
+// disallows VMX and the instruction raises #GP(0) (SDM Vol. 3C 26.2.1). The real
+// CR4 bit stays forced on, so the processor never leaves VMX operation.
+static ULONG64 VmExitHandleVmxon(PPER_CPU_DATA Cpu)
+{
+    ULONG64 shadow = 0;
+    if (VmxRead(VMCS_CR4_READ_SHADOW, &shadow) != 0) { return VmExitFail(Cpu); }
+    if ((shadow & CR4_VMXE) != 0) { return VmExitInjectGp(Cpu); }
+    return VmExitInjectUd(Cpu, EXIT_REASON_VMXON);
 }
 
 // Return gates are reached after the guest helper has restored all arguments,
@@ -645,10 +677,12 @@ ULONG64 VmExitDispatch(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     case EXIT_REASON_VMREAD:
     case EXIT_REASON_VMWRITE:
     case EXIT_REASON_VMXOFF:
-    case EXIT_REASON_VMXON:
     case EXIT_REASON_INVEPT:
     case EXIT_REASON_INVVPID:
         return VmExitInjectUd(Cpu, reason);
+
+    case EXIT_REASON_VMXON:
+        return VmExitHandleVmxon(Cpu);
 
     default:
         return VmExitFail(Cpu);

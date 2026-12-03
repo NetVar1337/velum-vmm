@@ -8,6 +8,7 @@
 #include "hook.h"
 #include "filter.h"
 #include "processor.h"
+#include "conceal.h"
 
 #define PERSIST_TAG 'rPvH'
 volatile LONG g_PersistActive = HV_STATE_STARTING;
@@ -58,6 +59,9 @@ NTSTATUS PersistAllocate(VOID)
         if (((ULONG_PTR)cpu->Persist.MsrBitmap & (PAGE_SIZE - 1)) != 0) {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
+        // ExAllocatePool2 zeroes the bitmap; arm the permanent FEATURE_CONTROL
+        // read interception before any core can launch with it.
+        ConcealMsrBitmapPrepare(cpu->Persist.MsrBitmap);
         for (vector = 0; vector < 256; ++vector) {
             SetGate(&((ROOT_GATE *)cpu->Persist.RootIdt)[vector],
                 (ULONG64)(ULONG_PTR)(vector == 2 ? HvRootNmi : HvRootFault), (USHORT)HvGetCs());

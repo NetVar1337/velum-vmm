@@ -33,6 +33,12 @@
 #define CONCEAL_TSC_LEAF15_PPM        20000ull
 #define CONCEAL_TSC_MSR_DELTA_LIMIT   1000000ull
 
+// CPUID exit-cost telemetry: CPUID has no "do not exit" control bit, so the
+// VM-exit round trip is the irreducible hypervisor residual. The best window
+// of five bounds scheduler noise; the number is logged, never used to fail.
+#define CONCEAL_CPUID_LOOP_WINDOWS     5u
+#define CONCEAL_CPUID_LOOP_ITERATIONS  10000u
+
 typedef struct _CONCEAL_CPUID_KEY {
     ULONG Leaf;
     ULONG Subleaf;
@@ -82,6 +88,40 @@ typedef struct _CONCEAL_CPUID_SAMPLE {
 static CONCEAL_CPUID_KEY g_CpuidResolved[CONCEAL_CPUID_ENTRIES];
 static CONCEAL_CPUID_SAMPLE g_ConcealBaseline[MAXIMUM_PROCESSORS][CONCEAL_CPUID_ENTRIES];
 static BOOLEAN g_ConcealCaptured;
+static ULONG64 g_CpuidNativeCost = ~(ULONG64)0;
+
+// Arms the permanent IA32_FEATURE_CONTROL read interception on a freshly
+// allocated, zeroed MSR bitmap (read-low half, SDM Vol. 3C 24.6.9). Unlike the
+// TSC pair, which is armed only while an offset is active, this bit is never
+// cleared: the firmware VT-x-disabled story must hold for the whole session.
+VOID ConcealMsrBitmapPrepare(PVOID MsrBitmap)
+{
+    UCHAR *bitmap = (UCHAR *)MsrBitmap;
+    bitmap[MSR_IA32_FEATURE_CONTROL / 8] |=
+        (UCHAR)(1u << (MSR_IA32_FEATURE_CONTROL % 8));
+}
+
+static ULONG64 ConcealTimeCpuidLoop(VOID)
+{
+    // Best-of-N windows of a tight CPUID(0) loop. Pre-emption and interrupts
+    // only inflate a window, so the minimum is the true per-exit cost.
+    int regs[4];
+    ULONG w, i;
+    ULONG64 best = ~(ULONG64)0;
+    for (w = 0; w < CONCEAL_CPUID_LOOP_WINDOWS; ++w) {
+        ULONG64 start, end, per;
+        _mm_lfence();
+        start = __rdtsc();
+        for (i = 0; i < CONCEAL_CPUID_LOOP_ITERATIONS; ++i) {
+            __cpuidex(regs, 0, 0);
+        }
+        _mm_lfence();
+        end = __rdtsc();
+        per = (end - start) / CONCEAL_CPUID_LOOP_ITERATIONS;
+        if (per < best) { best = per; }
+    }
+    return best;
+}
 
 static VOID ConcealSampleCore(ULONG Index)
 {
@@ -125,6 +165,9 @@ NTSTATUS ConcealCaptureAll(VOID)
         target.Mask = (KAFFINITY)1 << i;
         KeSetSystemGroupAffinityThread(&target, &previous);
         ConcealSampleCore(i);
+        // Native CPUID cost on core 0 only; the post-launch check re-measures
+        // the same loop as the guest and logs the irreducible exit overhead.
+        if (i == 0) { g_CpuidNativeCost = ConcealTimeCpuidLoop(); }
         KeRevertToUserGroupAffinityThread(&previous);
     }
     g_ConcealCaptured = TRUE;
@@ -280,6 +323,57 @@ static BOOLEAN ConcealCheckTsc(ULONG Index)
     return TRUE;
 }
 
+// IA32_FEATURE_CONTROL must read back as the emulated firmware state: lock set,
+// VMX-outside-SMX clear, everything else (including SMX) genuine. The read is
+// intercepted by the bitmap armed at allocation, so it exits to the MSR
+// handler instead of reaching hardware.
+static BOOLEAN ConcealCheckFeatureControl(ULONG Index)
+{
+    PPER_CPU_DATA cpu = g_PerCpuData[Index];
+    ULONG64 expected = (cpu->Capabilities.FeatureControl &
+        ~(ULONG64)FEATURE_VMX_OUTSIDE_SMX) | FEATURE_LOCK;
+    ULONG64 live = __readmsr(MSR_IA32_FEATURE_CONTROL);
+
+    if (live != expected) {
+        HV_ERROR("CONCEAL: core %lu FEATURE_CONTROL mismatch: expected 0x%016I64X live 0x%016I64X\n",
+            Index, expected, live);
+        return FALSE;
+    }
+    if ((live & FEATURE_LOCK) == 0 || (live & FEATURE_VMX_OUTSIDE_SMX) != 0) {
+        HV_ERROR("CONCEAL: core %lu FEATURE_CONTROL not locked-off (0x%016I64X)\n",
+            Index, live);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// CR4.VMXE stickiness: bare metal honors a guest write to the bit, and the
+// shadow must mirror it while the real bit stays forced on (vmexit.c). The
+// probe sets the bit, reads it back, then restores the original CR4. VMXON is
+// never executed, so nothing can consume the visible bit meanwhile.
+static BOOLEAN ConcealCheckCr4Vmxe(ULONG Index)
+{
+    ULONG64 original = __readcr4();
+    ULONG64 sticky, restored;
+
+    __writecr4(original | CR4_VMXE);
+    sticky = __readcr4();
+    __writecr4(original);
+    restored = __readcr4();
+
+    if ((sticky & CR4_VMXE) == 0 || (sticky & ~CR4_VMXE) != (original & ~CR4_VMXE)) {
+        HV_ERROR("CONCEAL: core %lu CR4.VMXE write not sticky: 0x%016I64X -> 0x%016I64X\n",
+            Index, original, sticky);
+        return FALSE;
+    }
+    if (restored != original) {
+        HV_ERROR("CONCEAL: core %lu CR4 restore mismatch: 0x%016I64X -> 0x%016I64X\n",
+            Index, original, restored);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 NTSTATUS ConcealSelfCheckAll(VOID)
 {
     GROUP_AFFINITY target = { 0 }, previous;
@@ -293,9 +387,20 @@ NTSTATUS ConcealSelfCheckAll(VOID)
         target.Mask = (KAFFINITY)1 << i;
         KeSetSystemGroupAffinityThread(&target, &previous);
         if (!ConcealCompareCore(i, &outer)) { ok = FALSE; }
+        if (!ConcealCheckFeatureControl(i)) { ok = FALSE; }
+        if (!ConcealCheckCr4Vmxe(i)) { ok = FALSE; }
         if (!ConcealRmwMsr(i, CONCEAL_MSR_LSTAR, "LSTAR")) { ok = FALSE; }
         if (!ConcealRmwMsr(i, MSR_IA32_SYSENTER_EIP, "SYSENTER_EIP")) { ok = FALSE; }
         if (!ConcealCheckTsc(i)) { ok = FALSE; }
+        if (i == 0) {
+            // Telemetry only: CPUID cost as guest minus native is the exit
+            // round trip, which no control bit can remove. Logged, never a
+            // failure condition.
+            ULONG64 guestCost = ConcealTimeCpuidLoop();
+            HV_INFO("CONCEAL: CPUID cost %I64u cycles native, %I64u as guest: irreducible exit overhead ~%I64u cycles\n",
+                g_CpuidNativeCost, guestCost,
+                guestCost > g_CpuidNativeCost ? guestCost - g_CpuidNativeCost : 0);
+        }
         KeRevertToUserGroupAffinityThread(&previous);
         if (outer) {
             // Nested VMX: the baseline itself was taken under an outer
@@ -306,7 +411,7 @@ NTSTATUS ConcealSelfCheckAll(VOID)
                 i);
         }
         if (ok) {
-            HV_INFO("CONCEAL: core %lu guest CPUID identical across %u leaves; MSR readback exact; TSC consistent\n",
+            HV_INFO("CONCEAL: core %lu CPUID identical (%u leaves), FEATURE_CONTROL locked-off, CR4.VMXE sticky, MSR readback exact, TSC consistent\n",
                 i, (unsigned int)CONCEAL_CPUID_ENTRIES);
         } else {
             ++failures;
