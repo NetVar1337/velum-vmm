@@ -1,0 +1,322 @@
+// hypervisor/src/conceal.c
+// Guest-side concealment verification. The baseline is captured per core while
+// Windows still executes natively, and re-sampled after the persistent launch,
+// when this same code runs in VMX non-root: CPUID then exits to the handler
+// (SDM Vol. 3C 25.1.2), while RDMSR/WRMSR/RDTSC execute natively because the
+// MSR bitmap stays zero and RDTSC exiting is never requested (vmcs.c). Every
+// check therefore observes exactly what a detector inside the guest observes.
+#include "common.h"
+#include "conceal.h"
+#include "control.h"
+#include "vmx.h"
+
+// IA32_LSTAR (SDM Vol. 4, Table 2-2): per-core syscall target, not a VMCS state
+// area. IA32_TSC (0x10) is the RDMSR alias of RDTSC's counter.
+#define CONCEAL_MSR_LSTAR    0xC0000082u
+#define CONCEAL_MSR_IA32_TSC 0x10u
+
+// CPUID leaf 1, ECX bit 31: hypervisor present (SDM Vol. 2A, Table 3-20).
+#define CONCEAL_HYPERVISOR_BIT 0x80000000ull
+
+// Sentinel table leaves resolved to "one past the maximum" at capture time, so
+// out-of-range leaf clamping is compared like any other leaf.
+#define CONCEAL_LEAF_MAX_BASIC_PLUS    0xFFFFFFF1u
+#define CONCEAL_LEAF_MAX_EXTENDED_PLUS 0xFFFFFFF2u
+
+// TSC windows: two ~20 ms sleeps timed by the shared-page interrupt clock
+// (KeQueryInterruptTimePrecise reads the KUSER_SHARED_DATA-backed precise
+// tick). Both clocks measure the same elapsed interval, so wake-up jitter
+// cancels in the ratio. Tolerances: 0.5% window-to-window agreement, 2% against
+// the leaf-15 enumeration, and at most ~0.3 ms RDMSR(IA32_TSC) lag after RDTSC.
+#define CONCEAL_TSC_WINDOW_100NS      (20ull * 10000ull)
+#define CONCEAL_TSC_WINDOW_PPM        5000ull
+#define CONCEAL_TSC_LEAF15_PPM        20000ull
+#define CONCEAL_TSC_MSR_DELTA_LIMIT   1000000ull
+
+typedef struct _CONCEAL_CPUID_KEY {
+    ULONG Leaf;
+    ULONG Subleaf;
+} CONCEAL_CPUID_KEY;
+
+// Deterministic leaves only. Topology-dependent leaves are sampled per core and
+// compared on the same core. The control leaf is sampled with a QUERY, a STOP
+// and an unknown command: while concealed all three must fall through to
+// genuine hardware values (persist.c), so the comparison also proves the
+// concealed control channel never answers an unauthenticated guest.
+static const CONCEAL_CPUID_KEY s_CpuidTable[] = {
+    { 0x00000000u, 0x00000000u },
+    { 0x00000001u, 0x00000000u },
+    { 0x00000002u, 0x00000000u },
+    { 0x00000004u, 0x00000000u }, { 0x00000004u, 0x00000001u },
+    { 0x00000004u, 0x00000002u }, { 0x00000004u, 0x00000003u },
+    { 0x00000006u, 0x00000000u },
+    { 0x00000007u, 0x00000000u },
+    { 0x0000000Au, 0x00000000u },
+    { 0x0000000Bu, 0x00000000u }, { 0x0000000Bu, 0x00000001u },
+    { 0x0000000Du, 0x00000000u }, { 0x0000000Du, 0x00000001u },
+    { 0x0000000Du, 0x00000002u },
+    { 0x00000015u, 0x00000000u }, { 0x00000016u, 0x00000000u },
+    { 0x0000001Fu, 0x00000000u }, { 0x0000001Fu, 0x00000001u },
+    { 0x40000000u, 0x00000000u }, { 0x40000001u, 0x00000000u },
+    { 0x40000002u, 0x00000000u },
+    { HV_CONTROL_LEAF, HV_CONTROL_QUERY },
+    { HV_CONTROL_LEAF, HV_CONTROL_STOP },
+    { HV_CONTROL_LEAF, 0x1234u },
+    { 0x80000000u, 0x00000000u }, { 0x80000001u, 0x00000000u },
+    { 0x80000002u, 0x00000000u }, { 0x80000003u, 0x00000000u },
+    { 0x80000004u, 0x00000000u }, { 0x80000005u, 0x00000000u },
+    { 0x80000006u, 0x00000000u }, { 0x80000007u, 0x00000000u },
+    { 0x80000008u, 0x00000000u },
+    { CONCEAL_LEAF_MAX_BASIC_PLUS,    0x00000000u },
+    { CONCEAL_LEAF_MAX_EXTENDED_PLUS, 0x00000000u },
+};
+
+#define CONCEAL_CPUID_ENTRIES 36u
+_Static_assert(sizeof(s_CpuidTable) / sizeof(s_CpuidTable[0]) == CONCEAL_CPUID_ENTRIES,
+    "the concealment leaf table must have exactly CONCEAL_CPUID_ENTRIES rows");
+
+typedef struct _CONCEAL_CPUID_SAMPLE {
+    ULONG64 Reg[4];
+} CONCEAL_CPUID_SAMPLE;
+
+static CONCEAL_CPUID_KEY g_CpuidResolved[CONCEAL_CPUID_ENTRIES];
+static CONCEAL_CPUID_SAMPLE g_ConcealBaseline[MAXIMUM_PROCESSORS][CONCEAL_CPUID_ENTRIES];
+static BOOLEAN g_ConcealCaptured;
+
+static VOID ConcealSampleCore(ULONG Index)
+{
+    // Caller is pinned to core Index and native execution. Sample every table
+    // leaf; the same leaf/subleaf is re-executed after launch.
+    int regs[4];
+    ULONG e, r;
+    for (e = 0; e < CONCEAL_CPUID_ENTRIES; ++e) {
+        __cpuidex(regs, (int)g_CpuidResolved[e].Leaf, (int)g_CpuidResolved[e].Subleaf);
+        for (r = 0; r < 4; ++r) {
+            g_ConcealBaseline[Index][e].Reg[r] = (ULONG64)(ULONG)regs[r];
+        }
+    }
+}
+
+NTSTATUS ConcealCaptureAll(VOID)
+{
+    GROUP_AFFINITY target = { 0 }, previous;
+    int regs[4];
+    ULONG maxBasic, maxExtended;
+    ULONG e, i;
+
+    if (g_CpuCount == 0 || g_CpuCount > MAXIMUM_PROCESSORS) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    // The maximum leaves are platform-wide; resolve the two out-of-range probes
+    // once so every core re-executes the identical leaf.
+    __cpuidex(regs, 0, 0);
+    maxBasic = (ULONG)regs[0];
+    __cpuidex(regs, (int)0x80000000u, 0);
+    maxExtended = (ULONG)regs[0];
+    for (e = 0; e < CONCEAL_CPUID_ENTRIES; ++e) {
+        g_CpuidResolved[e] = s_CpuidTable[e];
+        if (g_CpuidResolved[e].Leaf == CONCEAL_LEAF_MAX_BASIC_PLUS) {
+            g_CpuidResolved[e].Leaf = maxBasic + 1u;
+        } else if (g_CpuidResolved[e].Leaf == CONCEAL_LEAF_MAX_EXTENDED_PLUS) {
+            g_CpuidResolved[e].Leaf = maxExtended + 1u;
+        }
+    }
+    for (i = 0; i < g_CpuCount; ++i) {
+        target.Mask = (KAFFINITY)1 << i;
+        KeSetSystemGroupAffinityThread(&target, &previous);
+        ConcealSampleCore(i);
+        KeRevertToUserGroupAffinityThread(&previous);
+    }
+    g_ConcealCaptured = TRUE;
+    HV_INFO("CONCEAL: %lu core(s) baselined: %u CPUID leaves, max basic 0x%08lX, max extended 0x%08lX\n",
+        g_CpuCount, (unsigned int)CONCEAL_CPUID_ENTRIES, maxBasic, maxExtended);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN ConcealCompareCore(ULONG Index, PBOOLEAN OuterHypervisor)
+{
+    int regs[4];
+    ULONG e, r;
+
+    for (e = 0; e < CONCEAL_CPUID_ENTRIES; ++e) {
+        ULONG leaf = g_CpuidResolved[e].Leaf;
+        ULONG subleaf = g_CpuidResolved[e].Subleaf;
+        __cpuidex(regs, (int)leaf, (int)subleaf);
+        for (r = 0; r < 4; ++r) {
+            ULONG64 baseline = g_ConcealBaseline[Index][e].Reg[r];
+            ULONG64 live = (ULONG64)(ULONG)regs[r];
+
+            // Leaf 1 ECX bit 31 is the one field the handler intentionally
+            // clears (vmexit.c). Require it clear in the guest, and compare the
+            // remaining 31 bits exactly. A set bit in the baseline means an
+            // outer hypervisor was visible before launch (nested VMX); the
+            // caller reports that instead of failing the check.
+            if (leaf == 1u && subleaf == 0u && r == 2) {
+                if ((baseline & CONCEAL_HYPERVISOR_BIT) != 0) { *OuterHypervisor = TRUE; }
+                if ((live & CONCEAL_HYPERVISOR_BIT) != 0) {
+                    HV_ERROR("CONCEAL: core %lu CPUID leaf 1 ECX bit 31 still set in guest (0x%08I64X)\n",
+                        Index, live);
+                    return FALSE;
+                }
+                if ((baseline & ~CONCEAL_HYPERVISOR_BIT) != (live & ~CONCEAL_HYPERVISOR_BIT)) {
+                    HV_ERROR("CONCEAL: core %lu CPUID leaf 1 ECX differs from baseline: 0x%08I64X -> 0x%08I64X\n",
+                        Index, baseline, live);
+                    return FALSE;
+                }
+                continue;
+            }
+            if (baseline != live) {
+                HV_ERROR("CONCEAL: core %lu CPUID leaf 0x%08lX subleaf 0x%08lX register %lu differs: baseline 0x%08I64X live 0x%08I64X\n",
+                    Index, leaf, subleaf, r, baseline, live);
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+// The LSTAR/SYSENTER_EIP probe a detector uses: read, then write back a modified
+// value, then read again, all under CLI/STI. The window between the modified
+// write and the restore contains no syscall by this thread and no interrupt on
+// this core, so a wrong LSTAR is never fetched. With the MSR bitmap clear both
+// accesses execute in hardware and the readback must be exact.
+static BOOLEAN ConcealRmwMsr(ULONG Index, ULONG Msr, PCSTR Name)
+{
+    ULONG64 original, identical, probed, restored;
+
+    original = __readmsr(Msr);
+    _disable();
+    __writemsr(Msr, original);
+    identical = __readmsr(Msr);
+    __writemsr(Msr, original ^ 1ull);
+    probed = __readmsr(Msr);
+    __writemsr(Msr, original);
+    restored = __readmsr(Msr);
+    _enable();
+
+    if (identical != original || probed != (original ^ 1ull) || restored != original) {
+        HV_ERROR("CONCEAL: core %lu %s read-modify-write under CLI/STI mismatch: original 0x%016I64X identical 0x%016I64X probed 0x%016I64X restored 0x%016I64X\n",
+            Index, Name, original, identical, probed, restored);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN ConcealCheckTsc(ULONG Index)
+{
+    PPER_CPU_DATA cpu = g_PerCpuData[Index];
+    ULONG64 enumerated = cpu->Tsc.EnumeratedTscHz;
+    ULONG64 t0, t1, t2, hzA, hzB, delta;
+    ULONG64 qpcStamp;
+    ULONGLONG it0, it1, it2;
+    LARGE_INTEGER delay;
+    int regs[4];
+    BOOLEAN rdtscp = FALSE;
+
+    // Two timed windows: RDTSC deltas against the shared-page interrupt clock.
+    // Wake-up latency lengthens both intervals equally, so the ratio is immune
+    // to scheduler jitter; only clock skew moves it.
+    delay.QuadPart = -(LONGLONG)CONCEAL_TSC_WINDOW_100NS;
+    _mm_lfence(); t0 = __rdtsc(); it0 = KeQueryInterruptTimePrecise(&qpcStamp);
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    _mm_lfence(); t1 = __rdtsc(); it1 = KeQueryInterruptTimePrecise(&qpcStamp);
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    _mm_lfence(); t2 = __rdtsc(); it2 = KeQueryInterruptTimePrecise(&qpcStamp);
+    if (t1 <= t0 || t2 <= t1 || it1 <= it0 || it2 <= it1) {
+        HV_ERROR("CONCEAL: core %lu TSC or interrupt time not monotonic across windows\n", Index);
+        return FALSE;
+    }
+    hzA = ((t1 - t0) * 10000000ull) / (ULONG64)(it1 - it0);
+    hzB = ((t2 - t1) * 10000000ull) / (ULONG64)(it2 - it1);
+    delta = hzA > hzB ? hzA - hzB : hzB - hzA;
+    if (delta * 1000000ull > hzA * CONCEAL_TSC_WINDOW_PPM) {
+        HV_ERROR("CONCEAL: core %lu TSC rate not stable across windows: %I64u Hz vs %I64u Hz\n",
+            Index, hzA, hzB);
+        return FALSE;
+    }
+    // Leaf-15 enumeration (captured at TscInitializeForCore) when the platform
+    // reports one; virtualization platforms commonly leave it zero.
+    if (enumerated != 0) {
+        delta = hzA > enumerated ? hzA - enumerated : enumerated - hzA;
+        if (delta * 1000000ull > enumerated * CONCEAL_TSC_LEAF15_PPM) {
+            HV_ERROR("CONCEAL: core %lu TSC rate 0x%I64X Hz deviates from leaf-15 enumeration %I64u Hz\n",
+                Index, hzA, enumerated);
+            return FALSE;
+        }
+    }
+    // RDMSR(IA32_TSC) must track RDTSC; with offset zero the MSR is not
+    // intercepted (tsc.c arms only that bit), so both read the same counter.
+    {
+        ULONG64 rdtscValue, msrValue;
+        _disable();
+        _mm_lfence();
+        rdtscValue = __rdtsc();
+        msrValue = __readmsr(CONCEAL_MSR_IA32_TSC);
+        _enable();
+        if (msrValue < rdtscValue || msrValue - rdtscValue > CONCEAL_TSC_MSR_DELTA_LIMIT) {
+            HV_ERROR("CONCEAL: core %lu RDMSR(IA32_TSC) 0x%016I64X disagrees with RDTSC 0x%016I64X\n",
+                Index, msrValue, rdtscValue);
+            return FALSE;
+        }
+    }
+    // RDTSCP, when enumerated, is a serializing read of the same counter.
+    __cpuidex(regs, (int)0x80000001u, 0);
+    rdtscp = (((ULONG)regs[3] & (1u << 27)) != 0);
+    if (rdtscp) {
+        unsigned int aux = 0;
+        ULONG64 a, b;
+        _mm_lfence();
+        a = __rdtsc();
+        _mm_lfence();
+        b = __rdtscp(&aux);
+        if (b < a || b - a > CONCEAL_TSC_MSR_DELTA_LIMIT) {
+            HV_ERROR("CONCEAL: core %lu RDTSCP 0x%016I64X disagrees with RDTSC 0x%016I64X\n",
+                Index, b, a);
+            return FALSE;
+        }
+    }
+    HV_INFO("CONCEAL: core %lu TSC %I64u Hz stable across windows%s; leaf-15 %I64u Hz\n",
+        Index, hzA, rdtscp ? " with RDTSCP" : "", enumerated);
+    return TRUE;
+}
+
+NTSTATUS ConcealSelfCheckAll(VOID)
+{
+    GROUP_AFFINITY target = { 0 }, previous;
+    ULONG i;
+    ULONG failures = 0;
+
+    if (!g_ConcealCaptured) { return STATUS_INVALID_DEVICE_STATE; }
+    for (i = 0; i < g_CpuCount; ++i) {
+        BOOLEAN ok = TRUE;
+        BOOLEAN outer = FALSE;
+        target.Mask = (KAFFINITY)1 << i;
+        KeSetSystemGroupAffinityThread(&target, &previous);
+        if (!ConcealCompareCore(i, &outer)) { ok = FALSE; }
+        if (!ConcealRmwMsr(i, CONCEAL_MSR_LSTAR, "LSTAR")) { ok = FALSE; }
+        if (!ConcealRmwMsr(i, MSR_IA32_SYSENTER_EIP, "SYSENTER_EIP")) { ok = FALSE; }
+        if (!ConcealCheckTsc(i)) { ok = FALSE; }
+        KeRevertToUserGroupAffinityThread(&previous);
+        if (outer) {
+            // Nested VMX: the baseline itself was taken under an outer
+            // hypervisor, so a hidden leaf-1 bit diverges from that baseline by
+            // design. The cross-leaf consistency vector cannot be satisfied
+            // in that environment; report it instead of failing the load.
+            HV_ERROR("CONCEAL: core %lu baseline saw leaf-1 bit 31 set (outer hypervisor); concealed leaf-1 intentionally differs\n",
+                i);
+        }
+        if (ok) {
+            HV_INFO("CONCEAL: core %lu guest CPUID identical across %u leaves; MSR readback exact; TSC consistent\n",
+                i, (unsigned int)CONCEAL_CPUID_ENTRIES);
+        } else {
+            ++failures;
+        }
+    }
+    if (failures != 0) {
+        HV_ERROR("CONCEAL: self-check failed on %lu of %lu core(s)\n", failures, g_CpuCount);
+        return STATUS_UNSUCCESSFUL;
+    }
+    HV_INFO("CONCEAL: guest-visible CPUID, MSRs and TSC match bare metal on %lu core(s)\n",
+        g_CpuCount);
+    return STATUS_SUCCESS;
+}

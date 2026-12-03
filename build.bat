@@ -46,7 +46,7 @@ for %%D in ("%HV_STAGE%\Hypervisor" "%HV_STAGE%\Console" "%HV_STAGE%\Temp" "%HV_
 )
 set "TEMP=%HV_STAGE%\Temp"
 set "TMP=%TEMP%"
-set "HV_MODULES=driver percpu vmcs vmxon vmexit ept hook persist native syscall filter vpid tsc monitor kernel_telemetry processor"
+set "HV_MODULES=driver conceal percpu vmcs vmxon vmexit ept hook persist native syscall filter vpid tsc monitor kernel_telemetry processor"
 echo [1/5] Compiling hypervisor
 for %%M in (%HV_MODULES%) do (
     cl.exe /nologo /c /TC /std:c11 /kernel /O2 /Oi /GS /Zl /Zp8 /W4 /WX %HV_C_DEBUG% ^

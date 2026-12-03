@@ -51,6 +51,21 @@ commit commands used by the driver's own kernel stubs are authenticated by
 entry RIP and remain serviced either way. This keeps guest-side leaf
 enumeration consistent with bare metal while the console is not running.
 
+## Concealment self-check
+
+Startup verifies concealment with runtime evidence. Before the first VMX
+transition each core captures a bare-metal baseline of 36 deterministic CPUID
+leaves (identity, cache, topology, feature and extended leaves, the hypervisor
+range, the control leaf under a QUERY, STOP and unknown command, and two
+out-of-range probes). After the persistent launch the driver re-runs the same
+leaves as the guest: every register must match the baseline, leaf-1 ECX bit 31
+must be clear, and the check also performs detector-style LSTAR and
+SYSENTER_EIP read-modify-write cycles under CLI/STI plus a TSC rate
+validation (timed windows against the shared-page interrupt clock, the leaf-15
+enumeration, RDMSR(IA32_TSC) and RDTSCP). A nested VMX baseline (leaf-1 bit 31
+set by an outer hypervisor) is reported, not treated as a mismatch. Any real
+mismatch fails the driver load with a rollback.
+
 Applied settings survive console reconnect, reset on driver reload, and are not
 stored in the filter profile. CPUID Apply/Reset leaves TSC settings unchanged.
 Changing VMware's boot-time `hypervisor.cpuid.v0` is a separate operation.

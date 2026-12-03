@@ -452,6 +452,11 @@ Editable identity rules are limited to 16 exact leaf/subleaf entries and restric
 
 The control leaf remains part of the CPUID ABI but is concealed while no administrative console is attached: unauthenticated QUERY/STOP requests and unknown commands fall through to genuine values, so guest leaf enumeration observes bare-metal behavior. Opening the control device unconceals the channel; the last handle close restores concealment. The CPL0 commit commands and the shutdown handshake are authenticated by entry RIP and CPL and are serviced regardless of concealment.
 
+### Concealment self-check
+
+Driver startup verifies the concealment contract instead of assuming it. Before the first VMX transition, each core captures a bare-metal baseline of 36 deterministic CPUID leaves, including the hypervisor range, the control leaf under a QUERY, STOP and unknown command, and two out-of-range probes one past the maximum basic and extended leaves. After the persistent launch the same code runs as the guest and re-executes every entry: values must be identical, leaf-1 ECX bit 31 must be clear, and only that bit may differ from the baseline (which happens only under nested VMX, where the baseline itself was taken under an outer hypervisor). The check then performs the detector-style LSTAR and SYSENTER_EIP read-modify-write cycles under CLI/STI and requires exact readback, and validates the TSC: two timed windows against the shared-page interrupt clock must agree within 0.5%, match the leaf-15 enumeration within 2% when the platform reports one, and RDMSR(IA32_TSC)/RDTSCP must track RDTSC. Any mismatch fails driver startup with a rollback, so a concealment regression cannot load silently. Implementation: [`conceal.c`](../../hypervisor/src/conceal.c).
+
+
 ### Trap surface
 
 The runtime intercepts only what each feature needs. CPUID, INVD, XSETBV and VMCALL exit unconditionally on Intel hardware (the architecture defines no control bit for them), HLT, RDTSC/RDTSCP, RDPMC, I/O, MWAIT, MONITOR, CR3/CR8 and debug-register access are not intercepted, and the MSR bitmap intercepts nothing while the TSC offset is zero. NMI interception stays because the policy return protocol depends on virtual NMIs.

@@ -1,0 +1,14 @@
+// hypervisor/include/conceal.h
+#pragma once
+#include <ntddk.h>
+
+// Guest-side concealment verification. ConcealCaptureAll records the bare-metal
+// CPUID baseline per core before any VMX transition; ConcealSelfCheckAll runs
+// after the persistent launch, when Windows is already the guest, and verifies
+// that guest-visible state still matches that baseline: CPUID equality across
+// deterministic leaves (including the concealed control leaf), exact LSTAR and
+// SYSENTER_EIP read-modify-write readback under CLI/STI, and TSC rate
+// consistency against the leaf-15 enumeration and the interrupt clock.
+// Both run at PASSIVE_LEVEL with pinned per-core affinity.
+NTSTATUS ConcealCaptureAll(VOID);    // DriverEntry, before the first VMXON/launch.
+NTSTATUS ConcealSelfCheckAll(VOID);  // DriverEntry, after PersistLaunchAllCores.

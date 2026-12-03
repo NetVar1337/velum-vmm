@@ -7,6 +7,7 @@
 #include "syscall.h"
 #include "monitor.h"
 #include "filter.h"
+#include "conceal.h"
 
 PPER_CPU_DATA g_PerCpuData[MAXIMUM_PROCESSORS] = { 0 };
 ULONG g_CpuCount = 0;
@@ -103,6 +104,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     g_CpuCount = count;
     g_VmxFailureCount = 0;
     RtlZeroMemory(g_PerCpuData, sizeof(g_PerCpuData));
+    // Bare-metal CPUID baseline per core, before any VMX transition, for the
+    // post-launch concealment self-check. Nothing needs rolling back on failure.
+    HV_INFO("START: capturing per-core CPUID baseline\n");
+    status = ConcealCaptureAll();
+    if (!NT_SUCCESS(status)) { return status; }
     HV_INFO("START: allocating per-CPU state\n");
     status = PerCpuAllocate();
     if (!NT_SUCCESS(status)) { goto Failed; }
@@ -190,6 +196,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     HV_INFO("VMX: persistent launch complete on %lu core(s); CPUID control leaf 0x%08X "
         "concealed until an administrative console attaches\n",
         g_CpuCount, HV_CONTROL_LEAF);
+
+    // Windows is now the guest on every core: re-run the baseline leaves and
+    // the MSR/TSC probes from guest context and verify they still look bare
+    // metal. Runs before the console device exists, so the control channel is
+    // still concealed and must fall through to genuine values.
+    HV_INFO("START: running concealment self-check\n");
+    status = ConcealSelfCheckAll();
+    if (!NT_SUCCESS(status)) { goto Failed; }
 
     // Publish runtime control with no syscall hooks installed.
     // Hooks are installed only by an explicit runtime control request.
