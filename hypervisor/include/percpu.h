@@ -76,9 +76,14 @@ typedef struct __declspec(align(64)) _PER_CPU_DATA {
     ULONG64 ExitReason;
     ULONG64 ExitGuestRax;
     // Guest clock at exit dispatch; the compensation window measures the exit
-    // round trip against this (vmexit.c).
+    // round trip against this (vmexit.c). Sampled only on exits whose handler
+    // may open a compensation window, so NMI/MTF/EPT/HLT exits skip the RDTSC.
     ULONG64 ExitEntryTsc;
     BOOLEAN ExitReasonValid;
+    // TRUE while VMCS ENTRY_INTERRUPTION_INFORMATION holds a nonzero value this
+    // core wrote (injected #GP/#UD/NMI). Lets the exit path skip the clearing
+    // VMWRITE on exits where the field is already zero (vmexit.c).
+    BOOLEAN EntryEventArmed;
     BOOLEAN TransferCet;
     PHYSICAL_ADDRESS EptPml4Pa;
     EPT_CONTEXT *Ept;

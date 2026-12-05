@@ -459,6 +459,7 @@ static ULONG64 VmExitInjectGp(PPER_CPU_DATA Cpu)
         VmxWrite(VMCS_ENTRY_INTERRUPTION_INFORMATION, 0x80000B0Dull) != 0) {
         return VmExitFail(Cpu);
     }
+    Cpu->EntryEventArmed = TRUE;
     // An emulated #GP costs a VM exit that bare metal does not pay; open the
     // compensation window so a detector timing the fault sees native cost.
     return VmExitCompensateArm(Cpu);
@@ -542,6 +543,7 @@ static ULONG64 VmExitHandleNmi(PPER_CPU_DATA Cpu, BOOLEAN Window)
             if (VmxWrite(VMCS_ENTRY_INTERRUPTION_INFORMATION, 0x80000202ull) != 0) {
                 return VmExitFail(Cpu);
             }
+            Cpu->EntryEventArmed = TRUE;
         }
         primary &= ~(ULONG64)PRIMARY_NMI_WINDOW_EXITING;
     } else { primary |= PRIMARY_NMI_WINDOW_EXITING; }
@@ -603,6 +605,7 @@ static ULONG64 VmExitInjectUd(PPER_CPU_DATA Cpu, ULONG64 Reason)
         return VmExitFail(Cpu);
     }
     (VOID)VmxWrite(VMCS_ENTRY_EXCEPTION_ERROR_CODE, 0);
+    Cpu->EntryEventArmed = TRUE;
     // Same rationale as the #GP path: the fault must not carry exit latency.
     return VmExitCompensateArm(Cpu);
 }
@@ -763,7 +766,10 @@ ULONG64 VmExitResumeFailure(PPER_CPU_DATA Cpu, ULONG Status)
 }
 
 // Restore interrupted event delivery before any path can resume the guest.
-static ULONG VmExitPrepareEvents(ULONG64 Reason)
+// When no event is pending and no injection is armed, the entry interruption
+// field is already zero and the clearing VMWRITE is skipped entirely; only
+// this core ever writes that field, so EntryEventArmed tracks it exactly.
+static ULONG VmExitPrepareEvents(PPER_CPU_DATA Cpu, ULONG64 Reason)
 {
     ULONG64 vectoring = 0, error = 0, length = 0;
     if (VmxRead(VMCS_IDT_VECTORING_INFORMATION, &vectoring) != 0) { return 1; }
@@ -775,22 +781,48 @@ static ULONG VmExitPrepareEvents(ULONG64 Reason)
             (VmxRead(VMCS_EXIT_INSTRUCTION_LENGTH, &length) != 0 ||
              VmxWrite(VMCS_ENTRY_INSTRUCTION_LENGTH, length) != 0)) { return 1; }
         vectoring &= ~(1ull << 12); // Reserved in VM-entry interruption information.
-    } else {
-        vectoring = 0;
-        if ((Reason & 0xFFFFu) == EXIT_REASON_EPT_VIOLATION) {
-            ULONG64 qualification = 0, blocking = 0;
-            if (VmxRead(VMCS_EXIT_QUALIFICATION, &qualification) != 0) { return 1; }
-            // Runtime requires virtual NMIs. An interrupted IRET can clear
-            // NMI blocking before an EPT exit; restore it before retrying IRET.
-            // Qualification bit 12 is defined here only without valid vectoring.
-            if ((qualification & (1ull << 12)) != 0 &&
-                (VmxRead(VMCS_GUEST_INTERRUPTIBILITY_STATE, &blocking) != 0 ||
-                 VmxWrite(VMCS_GUEST_INTERRUPTIBILITY_STATE, blocking | 8ull) != 0)) {
-                return 1;
-            }
+        if (VmxWrite(VMCS_ENTRY_INTERRUPTION_INFORMATION, vectoring) != 0) { return 1; }
+        Cpu->EntryEventArmed = TRUE; // The entry field is nonzero until cleared below.
+        return 0;
+    }
+    if ((Reason & 0xFFFFu) == EXIT_REASON_EPT_VIOLATION) {
+        ULONG64 qualification = 0, blocking = 0;
+        if (VmxRead(VMCS_EXIT_QUALIFICATION, &qualification) != 0) { return 1; }
+        // Runtime requires virtual NMIs. An interrupted IRET can clear
+        // NMI blocking before an EPT exit; restore it before retrying IRET.
+        // Qualification bit 12 is defined here only without valid vectoring.
+        if ((qualification & (1ull << 12)) != 0 &&
+            (VmxRead(VMCS_GUEST_INTERRUPTIBILITY_STATE, &blocking) != 0 ||
+             VmxWrite(VMCS_GUEST_INTERRUPTIBILITY_STATE, blocking | 8ull) != 0)) {
+            return 1;
         }
     }
-    return VmxWrite(VMCS_ENTRY_INTERRUPTION_INFORMATION, vectoring);
+    if (Cpu->EntryEventArmed) {
+        Cpu->EntryEventArmed = FALSE;
+        return VmxWrite(VMCS_ENTRY_INTERRUPTION_INFORMATION, 0);
+    }
+    return 0;
+}
+
+// True for exit reasons whose handler can open a clock-compensation window
+// (CPUID, MSR access, MOV to CR, VMXON, XSETBV, and the exception entry that
+// dispatches the UD2 syscall trap). All other exits never read ExitEntryTsc,
+// so dispatch skips the RDTSC for them.
+static BOOLEAN VmExitReasonMayCompensate(ULONG Reason)
+{
+    switch (Reason) {
+    case 0:   // exception/NMI entry; the UD2 variant dispatches the syscall trap
+    case 28:  // MOV to CR
+    case 31:  // RDMSR
+    case 32:  // WRMSR
+    case EXIT_REASON_VMCALL:
+    case EXIT_REASON_CPUID:
+    case EXIT_REASON_VMXON:
+    case EXIT_REASON_XSETBV:
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
 // Returns VMEXIT_ACTION_RESUME (0) to request VMRESUME, or the launcher RSP for
@@ -805,16 +837,17 @@ ULONG64 VmExitDispatch(PPER_CPU_DATA Cpu, ULONG64 GuestRax)
     Cpu->ExitReasonValid = result == 0;
     Cpu->ExitReason = reason;
     Cpu->ExitGuestRax = GuestRax;
-    // Guest clock at dispatch: the reference point for the compensation debt.
-    Cpu->ExitEntryTsc = __rdtsc();
 
     if (result != 0) { return VmExitFail(Cpu); }
 
     if ((reason & (1ull << 31)) != 0) { return VmExitFail(Cpu); }
-    if (Cpu->Persist.Launched && VmExitPrepareEvents(reason) != 0) {
+    if (Cpu->Persist.Launched && VmExitPrepareEvents(Cpu, reason) != 0) {
         return VmExitFail(Cpu);
     }
     reason &= 0xFFFFu;
+    // Guest clock at dispatch: the reference point for the compensation debt.
+    // Only compensation-capable exits sample it (see VmExitReasonMayCompensate).
+    if (VmExitReasonMayCompensate((ULONG)reason)) { Cpu->ExitEntryTsc = __rdtsc(); }
     if (Cpu->FilterReturnPending) { return VmExitFilterRetired(Cpu, reason); }
 
     // Restore any outstanding replay before dispatching an intervening exit.

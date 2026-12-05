@@ -131,7 +131,11 @@ Mitigated, with per-core startup self-checks (`conceal.c`):
 - **Hooked-entry latency.** With EPT hooks enabled, the first execution and
   any data access on a shadowed page pay violation + MTF round trips. Keep
   hooks off when observing timing-sensitive workloads; hooks are off by
-  default at load.
+  default at load. The dispatch path also skips work no exit needs: the
+  dispatch-time RDTSC is sampled only on exits that can open a compensation
+  window, and the entry-interruption-information clearing VMWRITE runs only
+  when an injection is actually armed (`PER_CPU_DATA.EntryEventArmed`), so
+  NMI/MTF/EPT exits pay one less VMCS access each.
 - **Test-signing posture.** An unsigned driver requires the F7/test-signing
   boot, and the code-integrity state (`SystemCodeIntegrityInformation`,
   bcdedit) is visible to any guest program. Only a production-signed driver
